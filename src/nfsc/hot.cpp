@@ -1,10 +1,9 @@
 // Native replacements of hot game functions: the same double-precision steps and float stores as the translated x87
-// code, the same register results. hot_native=0 runs the translated bodies instead.
+// code, the same register results.
 
 #include "hot.h"
 
 #include <native.h>
-#include <platform/config.h>
 #include <recomp.h>
 
 #include <cmath>
@@ -13,35 +12,8 @@
 namespace nfsc
 {
 
-// Translated bodies of the overridden guest functions.
-void sub_70f0b0_guest(win32::WinApplication* app, x86::CPU& cpu);
-void sub_71b630_guest(win32::WinApplication* app, x86::CPU& cpu);
-void sub_46fb20_guest(win32::WinApplication* app, x86::CPU& cpu);
-void sub_46fcc0_guest(win32::WinApplication* app, x86::CPU& cpu);
-void sub_7e9a60_guest(win32::WinApplication* app, x86::CPU& cpu);
-void sub_605910_guest(win32::WinApplication* app, x86::CPU& cpu);
-void sub_7384c0_guest(win32::WinApplication* app, x86::CPU& cpu);
-void sub_46cad0_guest(win32::WinApplication* app, x86::CPU& cpu);
-void sub_558360_guest(win32::WinApplication* app, x86::CPU& cpu);
-void sub_7e7c30_guest(win32::WinApplication* app, x86::CPU& cpu);
-void sub_79f9c0_guest(win32::WinApplication* app, x86::CPU& cpu);
-void sub_699420_guest(win32::WinApplication* app, x86::CPU& cpu);
-void sub_7ec920_guest(win32::WinApplication* app, x86::CPU& cpu);
-void sub_401710_guest(win32::WinApplication* app, x86::CPU& cpu);
-void sub_71a350_guest(win32::WinApplication* app, x86::CPU& cpu);
-void sub_7381a0_guest(win32::WinApplication* app, x86::CPU& cpu);
-
 namespace
 {
-
-int s_native = -1;
-
-bool useNative()
-{
-    if (s_native < 0)
-        s_native = pf::Config::getBool("hot_native", true) ? 1 : 0;
-    return s_native != 0;
-}
 
 x86::reg32 arg(const x86::CPU& cpu, int index)
 {
@@ -59,7 +31,7 @@ bool parityFlag(x86::reg32 value)
     return !x86::parity8(x86::reg8(value));
 }
 
-// The CRC-32 of 0x46cad0 eight bytes per step (crc_fast=1): the guest's table (most significant bit first,
+// The CRC-32 of 0x46cad0 eight bytes per step: the guest's table (most significant bit first,
 // polynomial 0x04c11db7) and the seven tables of one to seven more zero bytes after it. Built once from the guest
 // table, used only when that table is the one the polynomial gives; the same values as one byte per step.
 struct CrcTables
@@ -84,33 +56,24 @@ struct CrcTables
     }
 };
 
-bool crcFast()
-{
-    static const bool s_fast = pf::Config::getBool("crc_fast", true);
-    return s_fast;
-}
-
 // The byte loop of 0x46cad0 over length bytes at p from crc, eight bytes per step where the tables allow.
 x86::reg32 crcBytes(const x86::reg8* p, x86::sreg32 length, x86::reg32 crc, x86::reg32 table)
 {
     x86::sreg32 i = 0;
-    if (crcFast())
+    static const CrcTables s_tables;
+    if (s_tables.valid)
     {
-        static const CrcTables s_tables;
-        if (s_tables.valid)
+        const auto& t = s_tables.t;
+        for (; i + 8 <= length; i += 8)
         {
-            const auto& t = s_tables.t;
-            for (; i + 8 <= length; i += 8)
-            {
-                const uint8_t* b = p + i;
-                const uint32_t c = crc ^ (uint32_t(b[0]) << 24 | uint32_t(b[1]) << 16 | uint32_t(b[2]) << 8 | b[3]);
-                crc = t[7][c >> 24] ^ t[6][c >> 16 & 0xff] ^ t[5][c >> 8 & 0xff] ^ t[4][c & 0xff] ^ t[3][b[4]]
-                    ^ t[2][b[5]] ^ t[1][b[6]] ^ t[0][b[7]];
-            }
-            for (; i < length; ++i)
-                crc = t[0][(crc >> 24 ^ p[i]) & 0xff] ^ crc << 8;
-            return crc;
+            const uint8_t* b = p + i;
+            const uint32_t c = crc ^ (uint32_t(b[0]) << 24 | uint32_t(b[1]) << 16 | uint32_t(b[2]) << 8 | b[3]);
+            crc = t[7][c >> 24] ^ t[6][c >> 16 & 0xff] ^ t[5][c >> 8 & 0xff] ^ t[4][c & 0xff] ^ t[3][b[4]]
+                ^ t[2][b[5]] ^ t[1][b[6]] ^ t[0][b[7]];
         }
+        for (; i < length; ++i)
+            crc = t[0][(crc >> 24 ^ p[i]) & 0xff] ^ crc << 8;
+        return crc;
     }
     for (; i < length; ++i)
         crc = rc::ld32(table + 4 * ((crc >> 24 ^ p[i]) & 0xff)) ^ crc << 8;
@@ -313,13 +276,8 @@ namespace native
 {
 
 // Box transform (cdecl: matrix, a, b), 0x70f0b0.
-void sub_70f0b0(win32::WinApplication* app, x86::CPU& cpu)
+void sub_70f0b0(win32::WinApplication*, x86::CPU& cpu)
 {
-    if (!useNative())
-    {
-        sub_70f0b0_guest(app, cpu);
-        return;
-    }
     const x86::reg32 m = arg(cpu, 0);
     const x86::reg32 pa = arg(cpu, 1);
     const x86::reg32 pb = arg(cpu, 2);
@@ -346,13 +304,8 @@ void sub_70f0b0(win32::WinApplication* app, x86::CPU& cpu)
 
 // View frustum test of a box (thiscall: view, a, b, matrix or 0), 0x71b630: 0 outside one of the six planes at
 // [view]+0x140, 2 inside all, 1 otherwise. The box corners a, b are transformed first when the matrix is given.
-void sub_71b630(win32::WinApplication* app, x86::CPU& cpu)
+void sub_71b630(win32::WinApplication*, x86::CPU& cpu)
 {
-    if (!useNative())
-    {
-        sub_71b630_guest(app, cpu);
-        return;
-    }
     ViewBoxDetail detail;
     const int result = viewBoxTest(cpu.ecx, arg(cpu, 0), arg(cpu, 1), arg(cpu, 2), &detail);
     if (detail.transformed)
@@ -366,13 +319,8 @@ void sub_71b630(win32::WinApplication* app, x86::CPU& cpu)
 }
 
 // Grows the 2D box min..max to hold p (cdecl: min, max, p), 0x46fb20.
-void sub_46fb20(win32::WinApplication* app, x86::CPU& cpu)
+void sub_46fb20(win32::WinApplication*, x86::CPU& cpu)
 {
-    if (!useNative())
-    {
-        sub_46fb20_guest(app, cpu);
-        return;
-    }
     const x86::reg32 lo = arg(cpu, 0);
     const x86::reg32 hi = arg(cpu, 1);
     const x86::reg32 p = arg(cpu, 2);
@@ -395,13 +343,8 @@ void sub_46fb20(win32::WinApplication* app, x86::CPU& cpu)
 }
 
 // True when p is inside the 2D box min..max grown by r (cdecl: min, max, p, r), 0x46fcc0.
-void sub_46fcc0(win32::WinApplication* app, x86::CPU& cpu)
+void sub_46fcc0(win32::WinApplication*, x86::CPU& cpu)
 {
-    if (!useNative())
-    {
-        sub_46fcc0_guest(app, cpu);
-        return;
-    }
     const x86::reg32 lo = arg(cpu, 0);
     const x86::reg32 hi = arg(cpu, 1);
     const x86::reg32 p = arg(cpu, 2);
@@ -432,13 +375,8 @@ void sub_46fcc0(win32::WinApplication* app, x86::CPU& cpu)
 }
 
 // 2D bounds (x, z) of three points (thiscall: out, a, b, c), 0x7e9a60: out = min x, min z, max x, max z; returns out.
-void sub_7e9a60(win32::WinApplication* app, x86::CPU& cpu)
+void sub_7e9a60(win32::WinApplication*, x86::CPU& cpu)
 {
-    if (!useNative())
-    {
-        sub_7e9a60_guest(app, cpu);
-        return;
-    }
     const x86::reg32 out = cpu.ecx;
     const x86::reg32 p0 = arg(cpu, 0), p1 = arg(cpu, 1), p2 = arg(cpu, 2);
     float v = 0;
@@ -472,13 +410,8 @@ void sub_7e9a60(win32::WinApplication* app, x86::CPU& cpu)
 }
 
 // VU0_MATRIX4_mult: 4x4 matrix product out = a * b (cdecl: a, b, out), 0x605910.
-void sub_605910(win32::WinApplication* app, x86::CPU& cpu)
+void sub_605910(win32::WinApplication*, x86::CPU& cpu)
 {
-    if (!useNative())
-    {
-        sub_605910_guest(app, cpu);
-        return;
-    }
     const x86::reg32 pa = arg(cpu, 0);
     const x86::reg32 pb = arg(cpu, 1);
     const x86::reg32 out = arg(cpu, 2);
@@ -505,13 +438,8 @@ void sub_605910(win32::WinApplication* app, x86::CPU& cpu)
 
 // Irradiance::UpdateCoeffs (thiscall: coefficients, colour, scale, x, y, z), 0x7384c0: adds the colour times scale,
 // weighted by the spherical harmonics basis of the direction, to the ten four-channel coefficients.
-void sub_7384c0(win32::WinApplication* app, x86::CPU& cpu)
+void sub_7384c0(win32::WinApplication*, x86::CPU& cpu)
 {
-    if (!useNative())
-    {
-        sub_7384c0_guest(app, cpu);
-        return;
-    }
     const x86::reg32 colour = arg(cpu, 0);
     const double s = argFloat(cpu, 1);
     const double x = argFloat(cpu, 2), y = argFloat(cpu, 3), z = argFloat(cpu, 4);
@@ -556,13 +484,8 @@ void sub_7384c0(win32::WinApplication* app, x86::CPU& cpu)
 }
 
 // CRC-32 of data, then of the length's bytes, inverted (cdecl: data, length, crc), 0x46cad0.
-void sub_46cad0(win32::WinApplication* app, x86::CPU& cpu)
+void sub_46cad0(win32::WinApplication*, x86::CPU& cpu)
 {
-    if (!useNative())
-    {
-        sub_46cad0_guest(app, cpu);
-        return;
-    }
     constexpr x86::reg32 Table = 0x9c6268;
     const x86::reg32 data = arg(cpu, 0);
     const x86::sreg32 length = x86::sreg32(arg(cpu, 1));
@@ -589,13 +512,8 @@ void sub_46cad0(win32::WinApplication* app, x86::CPU& cpu)
 
 // Binary search for key in count entries of stride bytes at base, the key at offset in each entry; returns the
 // first entry with the key or 0 (cdecl: key, base, count, offset, stride), 0x558360.
-void sub_558360(win32::WinApplication* app, x86::CPU& cpu)
+void sub_558360(win32::WinApplication*, x86::CPU& cpu)
 {
-    if (!useNative())
-    {
-        sub_558360_guest(app, cpu);
-        return;
-    }
     const x86::reg32 key = arg(cpu, 0);
     const x86::reg32 base = arg(cpu, 1);
     const x86::reg32 count = arg(cpu, 2);
@@ -652,13 +570,8 @@ void sub_558360(win32::WinApplication* app, x86::CPU& cpu)
 
 // Triangle of a packed collision entry (thiscall: entries, index, origin, out), 0x7e7c30: three vertices of 16-bit
 // coordinates times the scale at 0xa7ad44 plus origin, as vectors with w = 0, then the entry's 16-bit flags.
-void sub_7e7c30(win32::WinApplication* app, x86::CPU& cpu)
+void sub_7e7c30(win32::WinApplication*, x86::CPU& cpu)
 {
-    if (!useNative())
-    {
-        sub_7e7c30_guest(app, cpu);
-        return;
-    }
     const x86::reg32 entry = cpu.ecx + arg(cpu, 0) * 8;
     const x86::reg32 origin = arg(cpu, 1);
     const x86::reg32 out = arg(cpu, 2);
@@ -688,13 +601,8 @@ void sub_7e7c30(win32::WinApplication* app, x86::CPU& cpu)
 // Distance attenuation of a directed object (cdecl: object, position, radius, distance out), 0x79f9c0: 0 when the
 // position is more than radius behind the object's plane; otherwise stores the distance and returns, truncated,
 // the factor at object+0x40 scaled by radius / (distance - radius) when that is above radius.
-void sub_79f9c0(win32::WinApplication* app, x86::CPU& cpu)
+void sub_79f9c0(win32::WinApplication*, x86::CPU& cpu)
 {
-    if (!useNative())
-    {
-        sub_79f9c0_guest(app, cpu);
-        return;
-    }
     const x86::reg32 object = arg(cpu, 0);
     const x86::reg32 position = arg(cpu, 1);
     const double radius = argFloat(cpu, 2);
@@ -728,13 +636,8 @@ void sub_79f9c0(win32::WinApplication* app, x86::CPU& cpu)
 
 // SplitPermTempChunks (cdecl: flag, chunk, size, out, offset, depth), 0x699420: splits loaded chunks into the
 // permanent or temporary buffer.
-void sub_699420(win32::WinApplication* app, x86::CPU& cpu)
+void sub_699420(win32::WinApplication*, x86::CPU& cpu)
 {
-    if (!useNative())
-    {
-        sub_699420_guest(app, cpu);
-        return;
-    }
     SplitState s = { cpu.ecx, cpu.edx, cpu.flags.pf != 0 };
     const x86::reg32 chunk = arg(cpu, 1);
     const x86::reg32 size = arg(cpu, 2);
@@ -752,13 +655,8 @@ void sub_699420(win32::WinApplication* app, x86::CPU& cpu)
 // Road spline system reduction (cdecl: system, out), 0x7ec920: on a row-major float matrix with its rows at +0x550,
 // row stride at +0x554 and size at +0x558, shifts row i left by size - i and clears the vacated end, then
 // eliminates the first column below each pivot (a zero pivot becomes 1e-20), storing the factors in out.
-void sub_7ec920(win32::WinApplication* app, x86::CPU& cpu)
+void sub_7ec920(win32::WinApplication*, x86::CPU& cpu)
 {
-    if (!useNative())
-    {
-        sub_7ec920_guest(app, cpu);
-        return;
-    }
     using x86::sreg32;
     const x86::reg32 m = arg(cpu, 0);
     const x86::reg32 out = arg(cpu, 1);
@@ -863,13 +761,8 @@ void sub_7ec920(win32::WinApplication* app, x86::CPU& cpu)
 }
 
 // Vector (x, y, z) of v with w (cdecl: out, v, w), 0x401710; returns out.
-void sub_401710(win32::WinApplication* app, x86::CPU& cpu)
+void sub_401710(win32::WinApplication*, x86::CPU& cpu)
 {
-    if (!useNative())
-    {
-        sub_401710_guest(app, cpu);
-        return;
-    }
     const x86::reg32 out = arg(cpu, 0);
     const x86::reg32 v = arg(cpu, 1);
     const x86::reg32 x = rc::ld32(v), y = rc::ld32(v + 4), z = rc::ld32(v + 8);
@@ -885,13 +778,8 @@ void sub_401710(win32::WinApplication* app, x86::CPU& cpu)
 
 // std::rotate of 8-byte elements (cdecl: first, middle, last), 0x71a350: the cycle algorithm, one cycle per
 // greatest common divisor step of the two lengths.
-void sub_71a350(win32::WinApplication* app, x86::CPU& cpu)
+void sub_71a350(win32::WinApplication*, x86::CPU& cpu)
 {
-    if (!useNative())
-    {
-        sub_71a350_guest(app, cpu);
-        return;
-    }
     using x86::sreg32;
     const x86::reg32 first = arg(cpu, 0);
     const x86::reg32 middle = arg(cpu, 1);
@@ -952,13 +840,8 @@ void sub_71a350(win32::WinApplication* app, x86::CPU& cpu)
 // QueryLightHelper (cdecl: query, info, light, x, y, z), 0x7381a0: for an active light whose range holds the
 // point, the attenuation (1 inside the inner radius, falling to 0 at the range), then by light type: a colour into
 // the info's list or nearest light, or the light and its attenuation into the query's list.
-void sub_7381a0(win32::WinApplication* app, x86::CPU& cpu)
+void sub_7381a0(win32::WinApplication*, x86::CPU& cpu)
 {
-    if (!useNative())
-    {
-        sub_7381a0_guest(app, cpu);
-        return;
-    }
     const x86::reg32 query = arg(cpu, 0);
     const x86::reg32 info = arg(cpu, 1);
     const x86::reg32 light = arg(cpu, 2);

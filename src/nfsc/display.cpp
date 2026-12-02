@@ -14,6 +14,8 @@
 #include <native.h>
 #include <platform/config.h>
 #include <platform/cores.h>
+#include <platform/faulthandler.h>
+#include <platform/gxm.h>
 #include <platform/layers.h>
 #include <platform/log.h>
 #include <platform/perf.h>
@@ -72,7 +74,7 @@ int currentHostPriority()
 }
 
 int s_overlap = 0;
-// shim_display_inline: the display thread's shims that need no lock skip the gate's enter call.
+// The display thread's shims that need no lock skip the gate's enter call (not with fx_profile).
 bool s_shimInline = false;
 // Set by the game thread as an overlapped call starts, cleared at the barrier; the display thread sees it set.
 std::atomic<bool> s_concurrent{false};
@@ -308,7 +310,7 @@ int shimEnter(win32::WinApplication* app, const x86::CPU& cpu, win32::MethodPtr 
     const bool waited = !s_deviceLock.tryLock();
     if (waited)
     {
-        // display_frontend: the display call holds the layer to its end, so it must not wait for FEManager::Update.
+        // The display call holds the layer to its end, so it must not wait for FEManager::Update.
         releaseFrontEnd();
         lockReleasingContext(s_deviceLock, app, cpu, true);
     }
@@ -493,6 +495,7 @@ private:
             writeFpscr(m_fpscr);
             const uint32_t start = pf::perf::now();
             m_startUs = start;
+            pf::gxm::Device::get().displayCall(true);
             if (s_crumbs)
             {
                 s_crumbCpu.store(&m_cpu, std::memory_order_relaxed);
@@ -522,6 +525,7 @@ private:
             bench::sample(bench::SeriesDisplay, pf::perf::now() - start);
             phases::displayDone(pf::perf::now() - start);
             scheduler::watchState(control, scheduler::WatchIdle);
+            pf::gxm::Device::get().displayCall(false);
             m_doneUs = pf::perf::now();
             std::atomic_thread_fence(std::memory_order_seq_cst);
             m_done.post();
@@ -597,8 +601,8 @@ bool overlapCall(const x86::CPU& cpu)
 // display_overlap=3: the frame's display call started after its first flush; MainLoop's call then returns at once.
 bool s_startedEarly = false;
 
-// display_frontend (with display_overlap=4): the race frame's display call starts before MainLoop's FEManager::Update;
-// the display thread's front end layer and FEngine::Render wait for that update.
+// With display_overlap=4 the race frame's display call starts before MainLoop's FEManager::Update; the display
+// thread's front end layer and FEngine::Render wait for that update.
 bool s_frontEnd = false;
 // FrontEndNone: no wait; FrontEndPending: the running call's FEManager::Update has not ended; FrontEndDone.
 enum FrontEndState { FrontEndNone, FrontEndPending, FrontEndDone };
@@ -724,17 +728,17 @@ void configure()
                     "registers and preemption points, the game thread's last barrier and the guest pages changed");
     }
     // fx_profile tags the shims in the gate's enter call, so it keeps every call.
-    s_shimInline = pf::Config::getBool("shim_display_inline", true) && !pf::layers::on();
+    s_shimInline = !pf::layers::on();
     s_overlap = std::max(0, std::min(4, pf::Config::getInt("display_overlap", 4)));
     if (s_overlap && census::recordsFrames())
     {
         pf::logError("display: display_overlap is off while display_census 1-3 records frames");
         s_overlap = 0;
     }
-    s_frontEnd = s_overlap == 4 && pf::Config::getBool("display_frontend", true);
+    s_frontEnd = s_overlap == 4;
     if (s_frontEnd)
     {
-        s_frontEndDone = new pf::Semaphore("display_frontend", 0);
+        s_frontEndDone = new pf::Semaphore("display_fe_wait", 0);
         pf::logInfo("display: race frames' display calls start before FEManager::Update; the front end layer waits "
                     "for it");
     }
@@ -801,21 +805,29 @@ bool frontEndStart(win32::WinApplication* app, x86::CPU& cpu)
     s_frontEndState.store(FrontEndPending, std::memory_order_seq_cst);
     startEarly(app, cpu, 4);
     if (s_startedEarly)
+    {
+        census::frontEndUpdate(true);
         return true;
+    }
     s_frontEndState.store(FrontEndNone, std::memory_order_seq_cst);
     return false;
 }
 
 void frontEndDone()
 {
+    census::frontEndUpdate(false);
     releaseFrontEnd();
 }
 
 void waitFrontEnd(const x86::CPU& cpu)
 {
-    if (!s_frontEndDone || !onDisplayThread(cpu) || !s_concurrent.load(std::memory_order_acquire) ||
-        s_frontEndState.load(std::memory_order_acquire) != FrontEndPending)
+    if (!s_frontEndDone || !onDisplayThread(cpu) || !s_concurrent.load(std::memory_order_acquire))
         return;
+    if (s_frontEndState.load(std::memory_order_acquire) != FrontEndPending)
+    {
+        census::frontEndWaited();
+        return;
+    }
     const uint32_t start = pf::perf::now();
     const bool done = s_frontEndDone->waitFor(FrontEndWaitMs);
     if (!done)
@@ -825,6 +837,7 @@ void waitFrontEnd(const x86::CPU& cpu)
         s_frontEndState.compare_exchange_strong(pending, FrontEndDone, std::memory_order_seq_cst);
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
+    census::frontEndWaited();
     phases::frontEndWait(pf::perf::now() - start, !done);
 }
 
@@ -860,13 +873,22 @@ void barrier(win32::WinApplication* app, x86::CPU& cpu, bool early, x86::reg32 s
         return;
     }
     if (overlap::insideEffectChange(cpu))
-        x86::guestTrap(rc::ld32(cpu.esp), "display barrier inside an effect change under effect_lock");
+        x86::guestTrap(rc::ld32(cpu.esp), "display barrier inside an effect change under the effects lock");
+    // Lock order: the display call may wait for a shared lock this thread holds (game state, collider, effects, events,
+    // allocators): named once, then waited for as before.
+    static std::atomic<bool> s_lockedBarrierNamed{ false };
+    if (const SharedLock* held = sharedLockHeld(cpu))
+    {
+        if (!s_lockedBarrierNamed.exchange(true, std::memory_order_relaxed))
+            pf::logError("display: a barrier from 0x%08x waits for the display call while holding the %s lock",
+                         site ? site : stackSite(cpu), held->name());
+    }
     const GuestLockGuard guard(s_barrierLock, app, cpu);
     if (!s_concurrent.load(std::memory_order_acquire))
         return;
     if (early && pf::perf::enabled())
         pf::perf::overlap(pf::perf::OverlapEarlyBarriers, 1);
-    // display_frontend: a display call waiting for FEManager::Update renders the front end as it is now.
+    // A display call waiting for FEManager::Update renders the front end as it is now.
     if (s_frontEnd)
         releaseFrontEnd();
     const uint32_t start = pf::perf::now();
@@ -937,6 +959,8 @@ namespace native
 // returns at once from an overlapped call. A game thread holding the execution lock more than once keeps the call.
 void sub_699230(win32::WinApplication* app, x86::CPU& cpu)
 {
+    if (__builtin_expect(pf::faulthandler::g_test != 0, 0))
+        pf::faulthandler::testFrame(rc::ld32(display::GameFlowState) == display::FlowRacing);
     if (display::s_startedEarly)
     {
         display::s_startedEarly = false;

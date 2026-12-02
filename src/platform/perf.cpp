@@ -307,13 +307,13 @@ void logBlocking(uint32_t elapsed, uint32_t frames)
     {
         const double perFrame = 1.0 / double(frames);
         line.append(" | overlap %.2f/frame: window %.1f barrier %.1f display %.1f ms, display holds %.1f/frame %.2f ms "
-                    "lock waits %.1f/frame %.2f ms, game lock waits %.1f/frame %.2f ms device waits %.1f/frame %.2f "
+                    "(held %.2f ms) lock waits %.1f/frame %.2f ms, game lock waits %.1f/frame %.2f ms device waits %.1f/frame %.2f "
                     "ms, "
                     "lock-free cs waits %.1f/frame %.2f ms, game-state locks %.0f/frame, early barriers %u",
                     overlap[OverlapCalls] * perFrame, msPerFrame(overlap[OverlapWindowUs], frames),
                     msPerFrame(overlap[OverlapBarrierUs], frames), msPerFrame(overlap[OverlapDisplayUs], frames),
                     overlap[OverlapHolds] * perFrame, msPerFrame(overlap[OverlapHoldUs], frames),
-                    overlap[OverlapDisplayWaits] * perFrame, msPerFrame(overlap[OverlapDisplayWaitUs], frames),
+                    msPerFrame(overlap[OverlapHeldUs], frames), overlap[OverlapDisplayWaits] * perFrame, msPerFrame(overlap[OverlapDisplayWaitUs], frames),
                     overlap[OverlapGameWaits] * perFrame, msPerFrame(overlap[OverlapGameWaitUs], frames),
                     overlap[OverlapDeviceWaits] * perFrame, msPerFrame(overlap[OverlapDeviceWaitUs], frames),
                     overlap[OverlapFreeCsWaits] * perFrame, msPerFrame(overlap[OverlapFreeCsWaitUs], frames),

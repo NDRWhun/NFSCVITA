@@ -92,17 +92,14 @@ const x86::reg32 QueuedFileStatus = 0x40;
 const x86::reg32 JoylogEnabled = 0x00a62ecc;
 const x86::reg32 JoylogReplaying = 0x00a99660;
 
-pf::LwMutex s_eventLock("event_alloc", true);
-// effect_lock: held by the display thread while it renders the particles and by the game thread while it creates or
-// destroys an effect beside a running display call.
-bool s_effectLock = false;
-pf::LwMutex s_effects("effects", true);
+SharedLock s_eventLock("event_alloc");
+// The effects lock: held by the display thread while it renders the particles and by the game thread while it creates
+// or destroys an effect beside a running display call.
+SharedLock s_effects("effects");
 // Set while a thread other than the display thread holds the effects lock.
 bool s_gameInEffect = false;
-// file_callback_defer: a finished queued file's callback seen by MainLoop's ServiceResourceLoading while a display call
-// runs waits for the frame's barrier (before FEManager::Update) instead of an early barrier.
-bool s_fileCallbackDefer = false;
-bool s_fileCallbackPending = false;
+// A finished queued file's callback seen by MainLoop's ServiceResourceLoading while a display call runs waits for the
+// frame's barrier (before FEManager::Update) instead of an early barrier.
 // bFile: reads outstanding (counted from submission until the completion service runs their callback) and the
 // completion service's list of finished reads (sentinel at its own address).
 const x86::reg32 BFileOutstanding = 0x00a996bc;
@@ -111,10 +108,8 @@ bool s_mainLoopService = false;
 // The return address of the ServiceResourceLoading call running (0: none): the site of its callbacks' barrier.
 x86::reg32 s_serviceCaller = 0;
 bool s_fileCallbacksWaiting = false;
-// resource_service_defer: MainLoop's ServiceResourceLoading call beside a running display call that would wait for it
-// (delayed resource callbacks to run, or a resource file whose read has finished to load) runs at the frame's barrier
-// instead, whole.
-bool s_serviceDefer = false;
+// MainLoop's ServiceResourceLoading call beside a running display call that would wait for it (delayed resource
+// callbacks to run, or a resource file whose read has finished to load) runs at the frame's barrier instead, whole.
 bool s_serviceWaiting = false;
 // ServiceResourceLoading: resource files loading (count), their list (sentinel at its own address, next at +0); a
 // resource file's loaded flag +0x30 and read in progress +0x2c.
@@ -147,14 +142,9 @@ const x86::reg32 SceneryInstanceFlags = 0x0c;
 const x86::reg32 SceneryHidden = 0x8;
 // The loaded scenery packs by section number: an entry's pack at +4.
 const x86::reg32 SceneryPacks = 0x00b69d3c;
-// scenery_flags_nowait: 1 the helper's change of only the hidden bit is written beside a running display call; 2 it is
-// written at the barrier.
-int s_sceneryFlags = 0;
-// Overrides whose helper call waits for the barrier (scenery_flags_nowait=2), in order.
+// Overrides whose helper call (a change of only the instance's hidden bit beside a running display call) waits for the
+// barrier, in order.
 std::vector<x86::reg32> s_sceneryWaiting;
-// stream_unload_nowait: eStreamPackLoader::UnloadStreamingEntry runs beside a running display call; it waits for the
-// end of rendering (0x732840) itself before an entry is unloaded.
-bool s_unloadNowait = false;
 
 // The helper's change to the instance's flags word: true when it changes nothing but the hidden bit (the record's
 // matrix is then left alone too: that needs a change of bit 0x800).
@@ -198,7 +188,7 @@ bool holdPiece(bool& heldLast)
     return false;
 }
 
-// scenery_flags_nowait=2: the helper calls left for the barrier, with each override's flags as they are then and its
+// The scenery helper calls left for the barrier, with each override's flags as they are then and its
 // section's scenery pack if the section is still loaded (as 0x79f250 finds it).
 void drainScenery(win32::WinApplication* app, x86::CPU& cpu)
 {
@@ -301,12 +291,12 @@ bool beforeQueuedFileCallbacks(win32::WinApplication* app, x86::CPU& cpu)
         return false;
     const x86::reg32 status = rc::ld32(rc::ld32(QueuedFileFirst) + QueuedFileStatus);
     const bool joylog = rc::ld8(JoylogEnabled) && rc::ld32(JoylogReplaying);
-    const bool deferrable = s_fileCallbackDefer && s_mainLoopService && rc::ld32(cpu.esp) == ServiceCheckCallbacks &&
-                            !joylog && !display::onDisplayThread(cpu);
-    // file_callback_pending: CheckQueuedFileCallbacks first runs bFile's completion service when reads are
-    // outstanding (0xa996bc), whose callbacks can finish the first queued file just before its status is read; with
-    // completions waiting in the service's list the call is deferred too.
-    const bool completions = s_fileCallbackPending && deferrable && rc::ld32(BFileOutstanding) &&
+    const bool deferrable = s_mainLoopService && rc::ld32(cpu.esp) == ServiceCheckCallbacks && !joylog &&
+                            !display::onDisplayThread(cpu);
+    // CheckQueuedFileCallbacks first runs bFile's completion service when reads are outstanding (0xa996bc), whose
+    // callbacks can finish the first queued file just before its status is read; with completions waiting in the
+    // service's list the call is deferred too.
+    const bool completions = deferrable && rc::ld32(BFileOutstanding) &&
                              rc::ld32(BFileCompleted) != BFileCompleted;
     if (status != 2 && status != 3 && !joylog && !completions)
         return false;
@@ -370,34 +360,28 @@ void loadingWork(uint32_t microseconds)
 
 void configure()
 {
-    s_effectLock = pf::Config::getBool("effect_lock", true);
-    s_fileCallbackDefer = pf::Config::getBool("file_callback_defer", true);
-    s_fileCallbackPending = s_fileCallbackDefer && pf::Config::getBool("file_callback_pending", true);
-    s_serviceDefer = pf::Config::getBool("resource_service_defer", true);
     s_loadBudgetUs = uint32_t(std::max(0, std::min(50, pf::Config::getInt("load_budget_ms", 0)))) * 1000u;
-    s_sceneryFlags = std::max(0, std::min(2, pf::Config::getInt("scenery_flags_nowait", 2)));
-    s_unloadNowait = pf::Config::getBool("stream_unload_nowait", true);
 }
 
 namespace
 {
 
 // An effect's constructor or destructor (its emitters and their particle clouds, which EmitterSystem::Render draws):
-// after a running audio update; then after a running display call, or with effect_lock under the effects lock while
-// a display call runs (on either thread).
+// after a running audio update; then after a running display call, or under the effects lock while a display call
+// runs (on either thread).
 void effectChange(win32::MethodPtr self, win32::MethodPtr body, win32::WinApplication* app, x86::CPU& cpu)
 {
     if (audioupdate::handOver(app, cpu, self))
         return;
     audioupdate::barrier(app, cpu);
-    if (!s_effectLock || !display::concurrent())
+    if (!display::concurrent())
     {
         display::barrier(app, cpu);
         body(app, cpu);
         return;
     }
     const bool game = !display::onDisplayThread(cpu);
-    lockReleasingContext(s_effects, app, cpu);
+    s_effects.lock(app, cpu);
     if (game)
         s_gameInEffect = true;
     body(app, cpu);
@@ -488,8 +472,8 @@ NFSC_AFTER_BARRIER(7d9320)
 
 // The scenery hierarchy helper (thiscall: scenery override, scenery pack; ret 4): sets the low half of the override's
 // instance's flags word from the override and, when bit 0x800 changes on an instance with bit 0x800000, turns its
-// matrix; after the barriers. With scenery_flags_nowait, a call of the override setter (0x79f250, 0x79f230) beside a
-// running display call that changes only the instance's hidden bit runs at once (1) or at the barrier (2).
+// matrix; after the barriers. A call of the override setter (0x79f250, 0x79f230) beside a running display call that
+// changes only the instance's hidden bit runs at the barrier (game code sees the old flags word until then).
 void sub_79f150(win32::WinApplication* app, x86::CPU& cpu)
 {
     if (audioupdate::handOver(app, cpu, &sub_79f150))
@@ -498,15 +482,10 @@ void sub_79f150(win32::WinApplication* app, x86::CPU& cpu)
     const x86::reg32 caller = rc::ld32(cpu.esp);
     const x86::reg32 override = cpu.ecx;
     const x86::reg32 pack = rc::ld32(cpu.esp + 4);
-    if (overlap::s_sceneryFlags && display::concurrent() && !display::onDisplayThread(cpu) &&
+    if (display::concurrent() && !display::onDisplayThread(cpu) &&
         (caller == overlap::SceneryOverrideSet || caller == overlap::SceneryOverrideApply) &&
         overlap::sceneryHiddenOnly(override, pack))
     {
-        if (overlap::s_sceneryFlags == 1)
-        {
-            sub_79f150_guest(app, cpu);
-            return;
-        }
         // The registers the helper leaves on this path; the flags word is written at the barrier.
         const x86::reg32 index = x86::reg32(x86::sreg32(x86::sreg16(rc::ld16(override + 2))));
         const x86::reg32 instance =
@@ -525,15 +504,13 @@ void sub_79f150(win32::WinApplication* app, x86::CPU& cpu)
 
 // eStreamPackLoader::UnloadStreamingEntry (thiscall: name hashes, count; ret 8): for each hash, moves its stream pack to
 // the front of the loader's pack list, takes one from the entry's use count and, at none, waits for the end of
-// rendering (0x732840, the barriers) and unloads the entry. After the barriers; with stream_unload_nowait beside a
-// running display call, so only an entry's unload waits.
+// rendering (0x732840, the barriers) and unloads the entry. After a running audio update; beside a running display
+// call, so only an entry's unload waits.
 void sub_55bb60(win32::WinApplication* app, x86::CPU& cpu)
 {
     if (audioupdate::handOver(app, cpu, &sub_55bb60))
         return;
     audioupdate::barrier(app, cpu);
-    if (!overlap::s_unloadNowait)
-        display::barrier(app, cpu);
     sub_55bb60_guest(app, cpu);
 }
 
@@ -559,29 +536,28 @@ void sub_750e30(win32::WinApplication* app, x86::CPU& cpu)
 }
 
 // EmitterSystem::Render (particle clouds, linked and geometry particles, DrawXenonEmitters): under the effects lock
-// with effect_lock while the call runs beside the game thread.
+// while the call runs beside the game thread.
 void sub_75aa10(win32::WinApplication* app, x86::CPU& cpu)
 {
-    if (!overlap::s_effectLock || !display::concurrent() || !display::onDisplayThread(cpu))
+    if (!display::concurrent() || !display::onDisplayThread(cpu))
     {
         sub_75aa10_guest(app, cpu);
         return;
     }
-    lockReleasingContext(overlap::s_effects, app, cpu);
+    const SharedLockGuard guard(overlap::s_effects, app, cpu);
     sub_75aa10_guest(app, cpu);
-    overlap::s_effects.unlock();
 }
 
 // ServiceResourceLoading: after the barriers when it has load completion callbacks to run (counts at 0xa995dc and
-// 0xa995e4); starting file reads needs no wait. On the audio thread it runs on the game thread. With
-// resource_service_defer, MainLoop's call beside a running display call that would wait (or while an earlier one waits)
-// runs at the frame's barrier instead (MainLoop does not read its result).
+// 0xa995e4); starting file reads needs no wait. On the audio thread it runs on the game thread. MainLoop's call beside
+// a running display call that would wait (or while an earlier one waits) runs at the frame's barrier instead (MainLoop
+// does not read its result).
 void sub_6b68d0(win32::WinApplication* app, x86::CPU& cpu)
 {
     if (audioupdate::handOver(app, cpu, &sub_6b68d0))
         return;
     const bool mainLoopCall = rc::ld32(cpu.esp) == overlap::MainLoopServiceLoading;
-    if (mainLoopCall && overlap::s_serviceDefer)
+    if (mainLoopCall)
     {
         if (display::concurrent() && !display::onDisplayThread(cpu) &&
             (overlap::s_serviceWaiting || overlap::serviceWouldWait()))
@@ -613,8 +589,8 @@ void sub_6b68d0(win32::WinApplication* app, x86::CPU& cpu)
     overlap::s_serviceCaller = outerCaller;
 }
 
-// FEManager::Update; MainLoop's call (display_overlap=4) starts the frame's display call after it, or with
-// display_frontend=1 before it: the display thread's front end layer then waits until this update has run.
+// FEManager::Update; MainLoop's call (display_overlap=4) starts a race frame's display call before it (the display
+// thread's front end layer then waits until this update has run), other frames' after it.
 void sub_5bb510(win32::WinApplication* app, x86::CPU& cpu)
 {
     const bool mainLoop = rc::ld32(cpu.esp) == overlap::MainLoopFrontEndUpdate;
@@ -647,12 +623,38 @@ void sub_5bb510(win32::WinApplication* app, x86::CPU& cpu)
     display::startEarly(app, cpu, 4);
 }
 
-// FEngine::Render: on the display thread of a call that started before MainLoop's FEManager::Update
-// (display_frontend), after that update.
+// FEngine::Render: on the display thread of a call that started before MainLoop's FEManager::Update, after that
+// update. Render first unlinks every package of the engine's package list (+0xd8:
+// count +0xdc, ends +0xe0 and +0xe4; FEMinList::RemNode leaves 0xabadcafe in the links) and then links them back
+// sorted by priority (+0x1c), then draws each package's objects. Game-thread code reads that list at any time
+// (cFEng::IsPackageInControl from the sim) and changes it (FEngine::UnloadPackage from event stimuli, chyron dismissal,
+// cFEng::PopNoControlPackage, FEngine::PushPackage and ProcessPackageCommands from FEManager::Update, which a
+// display_frontend call no longer waits for after 100 ms or once the game thread waits for the Direct3D layer), and an
+// unloaded package is freed. On a call beside the game thread, the display thread holds the execution lock for the
+// whole of Render, so Render and game-thread code run in turn as in the game's own single thread. The game
+// thread gives the lock up at its next preemption point (the FEMinList link changes have none inside).
 void sub_5f9e40(win32::WinApplication* app, x86::CPU& cpu)
 {
     display::waitFrontEnd(cpu);
+    if (!display::onDisplayThread(cpu) || !display::concurrent())
+    {
+        sub_5f9e40_guest(app, cpu);
+        return;
+    }
+    const bool timed = pf::perf::enabled();
+    const uint32_t start = timed ? pf::perf::now() : 0;
+    const bool held = app->holdContext(cpu);
+    const uint32_t acquired = timed ? pf::perf::now() : 0;
     sub_5f9e40_guest(app, cpu);
+    if (!held)
+        return;
+    app->releaseHeldContext(cpu);
+    if (timed)
+    {
+        pf::perf::overlap(pf::perf::OverlapHolds, 1);
+        pf::perf::overlap(pf::perf::OverlapHoldUs, acquired - start);
+        pf::perf::overlap(pf::perf::OverlapHeldUs, pf::perf::now() - acquired);
+    }
 }
 
 // The engine's passes that release up to three Direct3D objects queued for release (lists at 0xb1dbf8 and 0xb1eab0):

@@ -1,7 +1,7 @@
 // Native kernels of the audio mixer (RWAudioCore Dac thread): the per-voice filters 0x89f363 and 0x89f4f6 in the
 // same double-precision steps as their x87 code, the gain accumulation 0x8ad305, the scale 0x8ad12e and the clamp
 // 0x8b074c with NEON.
-// mixer_native=0 runs the translated kernels instead. The block render 0x8a74dd counts mixer blocks for perf_log.
+// The block render 0x8a74dd counts mixer blocks for perf_log.
 
 #include <lib/thread.h>
 #include <lib/winapp.h>
@@ -17,12 +17,7 @@
 namespace nfsc
 {
 
-// Translated bodies of the overridden guest functions.
-void sub_89f363_guest(win32::WinApplication* app, x86::CPU& cpu);
-void sub_89f4f6_guest(win32::WinApplication* app, x86::CPU& cpu);
-void sub_8ad305_guest(win32::WinApplication* app, x86::CPU& cpu);
-void sub_8ad12e_guest(win32::WinApplication* app, x86::CPU& cpu);
-void sub_8b074c_guest(win32::WinApplication* app, x86::CPU& cpu);
+// Translated body of the counted block render.
 void sub_8a74dd_guest(win32::WinApplication* app, x86::CPU& cpu);
 
 namespace
@@ -30,20 +25,6 @@ namespace
 
 // Anti-denormal offset of 0x89f4f6 (guest float at 0xa03bb8).
 constexpr x86::reg32 DenormalOffset = 0xa03bb8;
-
-// mixer_native, read once; relaxed, as the block service's worker thread reads it too.
-std::atomic<int> s_native{-1};
-
-bool useNative()
-{
-    int enabled = s_native.load(std::memory_order_relaxed);
-    if (enabled < 0)
-    {
-        enabled = pf::Config::getBool("mixer_native", true) ? 1 : 0;
-        s_native.store(enabled, std::memory_order_relaxed);
-    }
-    return enabled != 0;
-}
 
 x86::reg32 arg(const x86::CPU& cpu, int index)
 {
@@ -67,13 +48,8 @@ namespace native
 
 // Filter stage (cdecl: count, f, q, g, h, z, in, a, out, p, accumulate); returns the last output in st0.
 // out[i] = in[i] - z*f - q*a[i+1], z = out[i]; p[i] = (g*a[i] + a[i+1])*h, added to p[i] when accumulate is set.
-void sub_89f363(win32::WinApplication* app, x86::CPU& cpu)
+void sub_89f363(win32::WinApplication*, x86::CPU& cpu)
 {
-    if (!useNative())
-    {
-        sub_89f363_guest(app, cpu);
-        return;
-    }
     const x86::sreg32 count = x86::sreg32(arg(cpu, 0));
     const double f = argFloat(cpu, 1);
     const double q = argFloat(cpu, 2);
@@ -105,13 +81,8 @@ void sub_89f363(win32::WinApplication* app, x86::CPU& cpu)
 // Filter stage (cdecl: count, f, g, in, low, band, out, accumulate) with the anti-denormal offset c:
 // low[i] = (low[i] + c) - c; band[i] = in[i] - f*low[i], then (band[i] + c) - c = v; out[i] = (v*f + low[i])*g,
 // added to out[i] when accumulate is set.
-void sub_89f4f6(win32::WinApplication* app, x86::CPU& cpu)
+void sub_89f4f6(win32::WinApplication*, x86::CPU& cpu)
 {
-    if (!useNative())
-    {
-        sub_89f4f6_guest(app, cpu);
-        return;
-    }
     const x86::sreg32 count = x86::sreg32(arg(cpu, 0));
     const double f = argFloat(cpu, 1);
     const double g = argFloat(cpu, 2);
@@ -141,13 +112,8 @@ void sub_89f4f6(win32::WinApplication* app, x86::CPU& cpu)
 }
 
 // Gain accumulation (cdecl: destination, source, gain, count): destination[i] += gain * source[i].
-void sub_8ad305(win32::WinApplication* app, x86::CPU& cpu)
+void sub_8ad305(win32::WinApplication*, x86::CPU& cpu)
 {
-    if (!useNative())
-    {
-        sub_8ad305_guest(app, cpu);
-        return;
-    }
     const x86::reg32 destination = arg(cpu, 0);
     const x86::reg32 source = arg(cpu, 1);
     const float gain = argFloat(cpu, 2);
@@ -187,13 +153,8 @@ void sub_8ad305(win32::WinApplication* app, x86::CPU& cpu)
 }
 
 // Scale (cdecl: destination, source, gain, count): destination[i] = gain * source[i].
-void sub_8ad12e(win32::WinApplication* app, x86::CPU& cpu)
+void sub_8ad12e(win32::WinApplication*, x86::CPU& cpu)
 {
-    if (!useNative())
-    {
-        sub_8ad12e_guest(app, cpu);
-        return;
-    }
     const x86::reg32 destination = arg(cpu, 0);
     const x86::reg32 source = arg(cpu, 1);
     const float gain = argFloat(cpu, 2);
@@ -232,13 +193,8 @@ void sub_8ad12e(win32::WinApplication* app, x86::CPU& cpu)
 
 // Clamp (cdecl: buffer, low, high, count): values below low become low, values above high become high (bit copies
 // of the arguments); NaN stays.
-void sub_8b074c(win32::WinApplication* app, x86::CPU& cpu)
+void sub_8b074c(win32::WinApplication*, x86::CPU& cpu)
 {
-    if (!useNative())
-    {
-        sub_8b074c_guest(app, cpu);
-        return;
-    }
     const x86::reg32 buffer = arg(cpu, 0);
     const float low = argFloat(cpu, 1);
     const float high = argFloat(cpu, 2);

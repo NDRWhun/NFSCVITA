@@ -12,6 +12,7 @@
 
 #include <winapi/com.h>
 #include <winapi/kernel32.h>
+#include <platform/faulthandler.h>
 #include <platform/log.h>
 #include <platform/perf.h>
 #include <platform/sync.h>
@@ -193,6 +194,7 @@ WinApplication::WinApplication(const char* appName, x86::reg32 baseAddress, cons
     com::InitialiseComMemory(this);
     s_watchApp = this;
     pf::watchdog::setReporter(&WinApplication::watchReport);
+    pf::faulthandler::setGuestReporter(&scheduler::faultReport);
     strcpy(&getMemory<char>(m_appName->getBlockStart()), appName);
     getMemory<char>(m_env->getBlockStart()) = 0;
     WCHAR* wchar = &getMemory<WCHAR>(m_appNameW->getBlockStart());
@@ -206,6 +208,7 @@ WinApplication::WinApplication(const char* appName, x86::reg32 baseAddress, cons
 WinApplication::~WinApplication()
 {
     pf::watchdog::setReporter(nullptr);
+    pf::faulthandler::setGuestReporter(nullptr);
     // Timer callbacks and guest threads stop first so no guest code runs while resources are freed.
     Timer::fini();
     Thread::terminateAll();

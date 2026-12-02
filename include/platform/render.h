@@ -125,7 +125,10 @@ enum VertexProgram : uint8_t
     VpWorld1,
     VpWorldNormalMap1,
     VpUcap1,
-    // GPU transform programs (setting gpu_transform, shaders/transform.h): the WorldViewProj registers hold the world
+    // VpFeMask for the HUD line mesh drawn from map-space points (hudports.cpp, shaders/femaskmap_v.cg):
+    // the draws with MapTransformState 1 instead of VpFeMask.
+    VpFeMaskMap,
+    // GPU transform programs (shaders/transform.h): the WorldViewProj registers hold the world
     // matrix, the view block (uV) the view's matrices; constant block in uniform buffer 2.
     VpWorldGpu,
     VpWorldLowGpu,
@@ -572,6 +575,19 @@ uint8_t minAlpha(const TextureStorage& texture);
 // Arena helpers: null when the arena is full.
 float* allocateConstants(Frame& frame, uint32_t count, uint32_t* offset);
 void* allocateVertices(Frame& frame, uint32_t bytes);
+
+// The resources the device was asked to release, in order (any thread; the device logs them): entry n is the n-th
+// release since start. A reader that keeps a draw's resources beyond the frames that marked them reads the entries
+// since it took them to learn which ones went away.
+enum : uint32_t
+{
+    ReleaseLogSize = 4096
+};
+void logRelease(const void* resource);
+uint32_t releaseCount();
+// Entries [from, now) into out (ReleaseLogSize pointers) and their count; count ~0u when the log no longer holds
+// entry from. Returns now.
+uint32_t readReleases(uint32_t from, const void** out, uint32_t* count);
 
 inline bool operator==(const DrawState& a, const DrawState& b)
 {

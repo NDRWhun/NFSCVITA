@@ -2,7 +2,7 @@
 // the DAC thread hands each block's service over and renders the voice graph meanwhile, waiting for it where the
 // graph copies the service's mix buffer (Snd9Service, 0x8a4d78) and before the next System update. The worker holds
 // the System lock around the service as the update does; a service the worker has not started yet runs on the DAC
-// thread instead. mixer_split=0 runs the service in place, as does a mixer under the execution lock.
+// thread instead. A mixer under the execution lock runs the service in place.
 
 #include "mixsplit.h"
 #include "guestcall.h"
@@ -294,9 +294,9 @@ namespace native
 void sub_8a7de6(win32::WinApplication* app, x86::CPU& cpu)
 {
     using namespace mixsplit;
-    // Only beside a mixer that runs without the execution lock (mixer_parallel).
+    // Only beside a mixer that runs without the execution lock.
     const win32::Mutex* const executionLock = app->getMemory<win32::Mutex*>(cpu.efs + win32::teb::HostLock);
-    s_enabled = pf::Config::getBool("mixer_split", true) && !executionLock;
+    s_enabled = !executionLock;
     s_dacBlock = cpu.efs;
     sub_8a7de6_guest(app, cpu);
     join(app, cpu);

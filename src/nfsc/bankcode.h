@@ -11,8 +11,8 @@ namespace win32 { class WinApplication; }
 
 namespace nfsc { namespace bankcode {
 
-// Main thread, before guest code runs: lets calls through pointers reach the routines of loaded banks.
-// bank_native=0 interprets every routine.
+// Main thread, before guest code runs: lets calls through pointers reach the routines of loaded banks (recompiled ones
+// natively, the others interpreted).
 void install();
 
 // A recompiled bank routine (generated nfsc_bankcode.cpp), keyed by the hash of its reachable code.
@@ -51,7 +51,7 @@ x86::reg32 lib_898675(win32::WinApplication* app, x86::CPU& cpu, x86::reg32 args
 x86::reg32 lib_89869f(win32::WinApplication* app, x86::CPU& cpu, x86::reg32 args);
 x86::reg32 lib_8986b5(win32::WinApplication* app, x86::CPU& cpu, x86::reg32 args);
 
-// Main thread, from install: banklib_native and shadow_banklib.
+// Main thread, from install: reads shadow_banklib.
 void installLibrary();
 
 // Logs the shadow_banklib counts.

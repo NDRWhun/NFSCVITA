@@ -83,14 +83,12 @@ const x86::reg32 CarPoolSize = 0x00B77084;
 // bCountFreeMemory(7); TSMemoryPool::OverrideMalloc serves it).
 const x86::reg32 TrackPoolNumber = 7;
 
-// stream_memory_nowait: HandleMemoryAllocation runs beside a display call when no heap free of the Track Streaming
-// pool waits for the barrier; off for good once the display thread has allocated from that pool during a call.
-bool s_memoryNowait = false;
+// HandleMemoryAllocation runs beside a display call when no heap free of the Track Streaming pool waits for the
+// barrier; never again once the display thread has allocated from that pool during a call.
 std::atomic<bool> s_displayTrackPool{ false };
 
-// stream_unactivate_defer: MainLoop's ServiceNonGameState beside a running display call, when its HandleLoading would
-// unactivate a section (UnactivateSection waits for the display call), runs at the frame's barrier instead.
-bool s_unactivateDefer = false;
+// MainLoop's ServiceNonGameState beside a running display call, when its HandleLoading would unactivate a section
+// (UnactivateSection waits for the display call), runs at the frame's barrier instead.
 bool s_nonGameWaiting = false;
 // MainLoop's return address from ServiceNonGameState.
 const x86::reg32 MainLoopNonGameReturn = 0x006b7b88;
@@ -230,8 +228,6 @@ void activateOneTimed(win32::WinApplication* app, x86::CPU& cpu)
 
 void configure()
 {
-    s_memoryNowait = pf::Config::getBool("stream_memory_nowait", true);
-    s_unactivateDefer = pf::Config::getBool("stream_unactivate_defer", true);
     s_enabled = pf::Config::getBool("section_activate_per_frame", false);
     if (s_enabled)
         pf::logInfo("streaming: track sections activated one per game frame");
@@ -326,11 +322,11 @@ void sub_7a7e30(win32::WinApplication* app, x86::CPU& cpu)
 }
 
 // TrackStreamer::ServiceNonGameState (every MainLoop frame and loading screen step): once World_Service no longer
-// calls ServiceGameState, the sections left loaded are activated first. With stream_unactivate_defer, MainLoop's call
-// beside a running display call whose HandleLoading would unactivate a section runs at the frame's barrier instead.
+// calls ServiceGameState, the sections left loaded are activated first. MainLoop's call beside a running display call
+// whose HandleLoading would unactivate a section runs at the frame's barrier instead.
 void sub_7a7e10(win32::WinApplication* app, x86::CPU& cpu)
 {
-    if (streaming::s_unactivateDefer && rc::ld32(cpu.esp) == streaming::MainLoopNonGameReturn)
+    if (rc::ld32(cpu.esp) == streaming::MainLoopNonGameReturn)
     {
         if (display::concurrent() && !display::onDisplayThread(cpu) &&
             (streaming::s_nonGameWaiting || streaming::unactivateAhead()))
@@ -386,8 +382,7 @@ void sub_7a81b0(win32::WinApplication* app, x86::CPU& cpu)
 // TrackStreamer::HandleMemoryAllocation (thiscall, returns al): unloads loaded sections outside the current streaming
 // list, allocates the memory of the sections to load and throws sections out until bCountFreeMemory(7) leaves room.
 // It decides on the Track Streaming pool's free memory, which heap frees waiting for the barrier understate, so it
-// runs after the display overlap's barrier. With stream_memory_nowait, while no free of that pool waits it runs beside
-// the call: the game thread's frees of that pool during it run at once, as after the barrier (the sections it frees
+// runs after the display overlap's barrier, except that while no free of that pool waits it runs beside the call: the game thread's frees of that pool during it run at once, as after the barrier (the sections it frees
 // are not activated, so the display call does not draw them; activated ones go through UnactivateSection, which
 // waits itself); the pool's state is then what it would be after the barrier, unless the display thread used the pool
 // during the call (seen in TSMemoryPool::Malloc, which turns this off).
@@ -396,7 +391,7 @@ void sub_7a7060(win32::WinApplication* app, x86::CPU& cpu)
     if (audioupdate::handOver(app, cpu, &sub_7a7060))
         return;
     audioupdate::barrier(app, cpu);
-    if (streaming::s_memoryNowait && display::concurrent() && !display::onDisplayThread(cpu) &&
+    if (display::concurrent() && !display::onDisplayThread(cpu) &&
         !streaming::s_displayTrackPool.load(std::memory_order_relaxed) &&
         !overlap::heapFreesPending(streaming::TrackPoolNumber))
     {
@@ -414,7 +409,7 @@ void sub_7a7060(win32::WinApplication* app, x86::CPU& cpu)
 void sub_79def0(win32::WinApplication* app, x86::CPU& cpu)
 {
     const x86::reg32 pool = cpu.ecx;
-    if (streaming::s_memoryNowait && display::concurrent() && display::onDisplayThread(cpu))
+    if (display::concurrent() && display::onDisplayThread(cpu))
         streaming::s_displayTrackPool.store(true, std::memory_order_relaxed);
     sub_79def0_guest(app, cpu);
     const x86::reg32 cars = rc::ld32(streaming::CarPoolSize);

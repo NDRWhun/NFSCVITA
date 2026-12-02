@@ -26,14 +26,14 @@ void frameEnd(const x86::CPU& cpu);
 // Game thread: with display_overlap=mode starts the frame's display call here, beside the rest of the frame (3: after
 // MainLoop's first flush, its barrier and the deferred updates; 4: after MainLoop's front end update).
 void startEarly(win32::WinApplication* app, x86::CPU& cpu, int mode);
-// display_frontend=1 (with display_overlap=4): game thread, before MainLoop's FEManager::Update: starts the race
+// With display_overlap=4: game thread, before MainLoop's FEManager::Update: starts the race
 // frame's display call there; true when it started. The display thread's front end layer (0x730cb0) and
 // FEngine::Render then wait until that FEManager::Update has run (or the game thread waits for the display call or
 // for the Direct3D layer, or 100 ms have passed).
 bool frontEndStart(win32::WinApplication* app, x86::CPU& cpu);
 // Game thread: MainLoop's FEManager::Update has run.
 void frontEndDone();
-// Display thread: waits for FEManager::Update while a display_frontend call waits for it.
+// Display thread: waits for FEManager::Update while a display call started before it waits for it.
 void waitFrontEnd(const x86::CPU& cpu);
 // Game thread, perf_log: barriers it passes with no display call running count by site in region until the next
 // display call starts.

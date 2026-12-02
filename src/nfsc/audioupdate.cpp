@@ -120,8 +120,7 @@ bool s_serving = false;
 int s_gameThread = 0;
 // Game thread only (perf_log): what it is doing.
 pf::perf::AudioLockPart s_part = pf::perf::AudioLockOther;
-// audio_lock_batch: the update holds the audio System lock from start to end (taken once, the inner takes nest).
-bool s_batch = false;
+// The race-frame update holds the audio System lock from start to end (taken once, the inner takes nest).
 // Set by the game thread before it starts an update whose bank loader it ran itself; the audio thread skips it.
 bool s_aemsRan = false;
 
@@ -365,12 +364,10 @@ private:
             const uint32_t start = timed ? pf::perf::now() : 0;
             const uint64_t cpuStart = timed ? threadCpuUs() : 0;
             scheduler::watchFree(control, m_cpu);
-            m_batchHeld = s_batch;
-            if (m_batchHeld)
-                m_batchTaken = batchLock(m_app, m_cpu);
+            m_batchHeld = true;
+            m_batchTaken = batchLock(m_app, m_cpu);
             sub_521fe0_guest(m_app, m_cpu);
-            if (m_batchHeld)
-                batchUnlock(m_app, m_cpu, m_batchTaken);
+            batchUnlock(m_app, m_cpu, m_batchTaken);
             m_batchHeld = false;
             scheduler::watchState(control, scheduler::WatchIdle);
             if (timed)
@@ -421,7 +418,7 @@ AudioThread* createThread(win32::WinApplication* app, const x86::CPU& cpu)
     pf::logInfo("audio: the race frames' audio update runs on its own thread on core%s, priority %d, until %s%s",
                 core3 ? " 3" : "s 0-2", priority,
                 s_mode == 2 ? "the next frame's first event flush" : "the next frame starts",
-                s_batch ? ", holding the audio System lock throughout" : "");
+                ", holding the audio System lock throughout");
     return new AudioThread(app, cpu, priority, mask);
 }
 
@@ -514,9 +511,7 @@ void lockWaited(uint32_t section, uint32_t stack, uint32_t microseconds)
 void configure()
 {
     s_mode = std::max(0, std::min(2, pf::Config::getInt("audio_parallel", 0)));
-    s_batch = pf::Config::getBool("audio_lock_batch", true);
-    if (s_batch)
-        win32::kernel32::setWaitHook(&batchWait);
+    win32::kernel32::setWaitHook(&batchWait);
     // perf_log: the game thread's waits for the audio System lock by part, with or without the audio thread.
     if (pf::perf::enabled())
     {
@@ -621,8 +616,8 @@ void sub_521fe0(win32::WinApplication* app, x86::CPU& cpu)
     }
     const bool mainLoop = rc::ld32(cpu.esp) == MainLoopAudioReturn;
     const PartScope part(pf::perf::AudioLockUpdate);
-    // audio_lock_batch: MainLoop's update holds the audio System lock throughout here too.
-    const bool batch = s_batch && mainLoop && app->contextDepth() == 1 && !cpu.terminate &&
+    // MainLoop's race-frame update holds the audio System lock throughout here too.
+    const bool batch = mainLoop && app->contextDepth() == 1 && !cpu.terminate &&
                        rc::ld32(GameFlowState) == FlowRacing;
     const uint32_t taken = batch ? batchLock(app, cpu) : 0;
     sub_521fe0_guest(app, cpu);

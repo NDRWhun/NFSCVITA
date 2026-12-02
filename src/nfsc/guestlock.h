@@ -8,6 +8,8 @@
 #include <platform/perf.h>
 #include <platform/sync.h>
 
+#include <atomic>
+
 namespace nfsc
 {
 
@@ -70,6 +72,70 @@ inline void lockReleasingContext(M& mutex, win32::WinApplication* app, const x86
     pf::perf::overlap(pf::perf::Overlap(count + 1), pf::perf::now() - start);
 }
 
+// A recursive host lock that the display call can take while it runs beside the game thread (game state, colliders,
+// effects, events, allocators), knowing the guest thread block that holds it. Lock order: no thread waits for the
+// display call while it holds one (display::barrier names a caller that does, once), and every wait for one releases
+// the execution lock (the holder may need it to finish).
+class SharedLock
+{
+public:
+    explicit SharedLock(const char* name);
+
+    bool heldBy(const x86::CPU& cpu) const
+    {
+        return cpu.efs && m_owner.load(std::memory_order_relaxed) == cpu.efs;
+    }
+    void lock(win32::WinApplication* app, const x86::CPU& cpu)
+    {
+        lockReleasingContext(m_mutex, app, cpu);
+        acquired(cpu);
+    }
+    // After a lock of mutex() by other means (a timed wait).
+    void acquired(const x86::CPU& cpu)
+    {
+        if (m_depth++ == 0)
+            m_owner.store(cpu.efs, std::memory_order_relaxed);
+    }
+    void unlock()
+    {
+        if (--m_depth == 0)
+            m_owner.store(0, std::memory_order_relaxed);
+        m_mutex.unlock();
+    }
+    pf::LwMutex& mutex() { return m_mutex; }
+    const char* name() const { return m_name; }
+
+private:
+    SharedLock(const SharedLock&) = delete;
+    SharedLock& operator=(const SharedLock&) = delete;
+    const char*                 m_name;
+    pf::LwMutex                 m_mutex;
+    std::atomic<x86::reg32>     m_owner{ 0 };
+    int                         m_depth = 0;    // the owner's only
+};
+
+// The first shared lock the calling guest thread holds, or null.
+const SharedLock* sharedLockHeld(const x86::CPU& cpu);
+
+class SharedLockGuard
+{
+public:
+    SharedLockGuard(SharedLock& lock, win32::WinApplication* app, const x86::CPU& cpu)
+        :   m_lock(lock)
+    {
+        m_lock.lock(app, cpu);
+    }
+    ~SharedLockGuard()
+    {
+        m_lock.unlock();
+    }
+
+private:
+    SharedLockGuard(const SharedLockGuard&) = delete;
+    SharedLockGuard& operator=(const SharedLockGuard&) = delete;
+    SharedLock& m_lock;
+};
+
 // Holds a recursive host lock that guards game state.
 class GuestLockGuard
 {
@@ -95,26 +161,26 @@ private:
 class ConcurrentLockGuard
 {
 public:
-    ConcurrentLockGuard(pf::LwMutex& mutex, win32::WinApplication* app, const x86::CPU& cpu)
-        :   m_mutex(mutex)
+    ConcurrentLockGuard(SharedLock& lock, win32::WinApplication* app, const x86::CPU& cpu)
+        :   m_lock(lock)
         ,   m_locked(display::concurrent() || audioupdate::concurrent())
     {
         if (!m_locked)
             return;
-        lockReleasingContext(m_mutex, app, cpu);
+        m_lock.lock(app, cpu);
         if (pf::perf::enabled() && display::concurrent())
             pf::perf::overlap(pf::perf::OverlapStateLocks, 1);
     }
     ~ConcurrentLockGuard()
     {
         if (m_locked)
-            m_mutex.unlock();
+            m_lock.unlock();
     }
 
 private:
     ConcurrentLockGuard(const ConcurrentLockGuard&) = delete;
     ConcurrentLockGuard& operator=(const ConcurrentLockGuard&) = delete;
-    pf::LwMutex& m_mutex;
+    SharedLock& m_lock;
     const bool m_locked;
 };
 

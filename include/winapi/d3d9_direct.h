@@ -34,7 +34,7 @@ inline Device* device(x86::reg32 guest)
 }
 
 // Captures the next frame recorded to the capture folder as <name>.ppm when shown (any thread); turns: three
-// frames, drawn with gpu_transform 0, 1 and 0, as <name>_a, _b and _c. Ignored while an earlier request waits.
+// frames, drawn without, with and without the GPU transform, as <name>_a, _b and _c. Ignored while an earlier request waits.
 void requestCapture(const char* name, bool turns);
 
 enum TraceKind : uint8_t

@@ -56,6 +56,8 @@ void sub_55ebd0_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_55cd60_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_55caa0_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_76ada0_guest(win32::WinApplication* app, x86::CPU& cpu);
+// A car environment map face (envmap.cpp): the translated body or its kept-face replacement.
+void envmapFace(win32::WinApplication* app, x86::CPU& cpu);
 
 namespace phases
 {
@@ -226,7 +228,7 @@ double ms(uint32_t us)
 }
 
 // Game thread: the serial part's line (per frame: total, frames with an early barrier, max, parts, barriers passed in
-// its regions by site, front end waits of display_frontend).
+// its regions by site, the display thread's waits for FEManager::Update).
 void logSerial(char* text, size_t size)
 {
     uint32_t feWaits, feWaitUs, feWaitMaxUs, feTimeouts;
@@ -834,12 +836,24 @@ namespace native
 // pass, the main view, the post chain; the front end/HUD layer.
 NFSC_DISPLAY_TIMED(72eba0, Frame3d)
 NFSC_DISPLAY_PASS(72e0f0, Reflection, PassReflection)
-NFSC_DISPLAY_PASS(72e460, EnvFace, PassEnvmap)
+// A car environment map face: drawn by the game, or replayed from the kept faces or left as it is (envmap.cpp).
+void sub_72e460(win32::WinApplication* app, x86::CPU& cpu)
+{
+    const pf::layers::PassScope tag(pf::layers::PassEnvmap);
+    if (!pf::perf::enabled())
+    {
+        envmapFace(app, cpu);
+        return;
+    }
+    const uint32_t start = pf::perf::now();
+    envmapFace(app, cpu);
+    phases::addDisplay(phases::EnvFace, pf::perf::now() - start);
+}
 NFSC_DISPLAY_PASS(72e350, Mirror, PassMirror)
 NFSC_DISPLAY_PASS(7275a0, Depth, PassDepth)
 NFSC_DISPLAY_PASS(72e5b0, MainView, PassMain)
 NFSC_DISPLAY_PASS(729770, Post, PassPost)
-// The front end/HUD layer; with display_frontend after MainLoop's FEManager::Update of the call's frame.
+// The front end/HUD layer; with display_overlap=4 after MainLoop's FEManager::Update of the call's frame.
 void sub_730cb0(win32::WinApplication* app, x86::CPU& cpu)
 {
     const pf::layers::PassScope tag(pf::layers::PassHud);

@@ -1,10 +1,9 @@
 // Cars set up while the front end loads (game flow 1) are set up as front-end cars: LoadedRideInfo's constructor,
 // CarRenderInfo's constructor and CarRenderInfo::RefreshParts choose the front-end parts and LOD range only in game
-// flow 3. Setting front_end_car_flow (default 1; 0: the game's checks as they are).
+// flow 3, so the menu car after a race gets the front-end parts and LOD range as on a boot to the menu.
 
 #include <lib/winapp.h>
 #include <native.h>
-#include <platform/config.h>
 #include <recomp.h>
 
 namespace nfsc
@@ -26,8 +25,7 @@ typedef void (*Guest)(win32::WinApplication* app, x86::CPU& cpu);
 // Runs a translated function with the game flow read as "in front end" while the front end loads.
 void asFrontEnd(win32::WinApplication* app, x86::CPU& cpu, Guest guest)
 {
-    static const bool s_enabled = pf::Config::getBool("front_end_car_flow", true);
-    if (!s_enabled || rc::ld32(GameFlowState) != FlowLoadingFrontEnd)
+    if (rc::ld32(GameFlowState) != FlowLoadingFrontEnd)
     {
         guest(app, cpu);
         return;

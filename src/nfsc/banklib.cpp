@@ -1,6 +1,6 @@
 // Native bodies of the sound library functions the bank routines call (table 0xa7d6c0). Each takes the guest
 // address of its stack argument, returns eax and computes in the translated code's double steps and float stores.
-// banklib_native=0 runs the translated functions instead; shadow_banklib=1 compares every call with them.
+// shadow_banklib=1 compares every call with the translated functions.
 
 #include "bankcode.h"
 #include "shadow.h"
@@ -42,8 +42,8 @@ namespace bankcode
 namespace
 {
 
-// 0: translated functions, 1: native bodies, 2: native bodies compared with the translated functions.
-int s_mode = 1;
+// Native bodies compared with the translated functions (shadow_banklib).
+bool s_compare = false;
 
 shadow::Group s_shadow("shadow_banklib");
 
@@ -549,19 +549,6 @@ void asMethod(win32::WinApplication*, x86::CPU& cpu)
     cpu.esp += 4;
 }
 
-// The translated function G called as the routine's call instruction would: its CPU's esp at the return slot.
-[[gnu::cold, gnu::noinline]] x86::reg32 translated(win32::WinApplication* app, x86::CPU& cpu, x86::reg32 args, x86::reg32 address,
-                      win32::MethodPtr guest)
-{
-    const x86::reg32 esp = cpu.esp;
-    cpu.esp = args - 4;
-    cpu.ip = address;
-    app->allowPreemption(cpu);
-    guest(app, cpu);
-    cpu.esp = esp;
-    return cpu.eax;
-}
-
 template <Body F, Regions R>
 [[gnu::cold, gnu::noinline]] x86::reg32 compared(const char* name, win32::WinApplication* app, x86::CPU& cpu, x86::reg32 args,
                     x86::reg32 address, win32::MethodPtr guest)
@@ -583,10 +570,8 @@ template <Body F, Regions R>
 inline x86::reg32 run(const char* name, win32::WinApplication* app, x86::CPU& cpu, x86::reg32 args,
                       x86::reg32 address, win32::MethodPtr guest)
 {
-    if (__builtin_expect(s_mode == 1, 1))
+    if (__builtin_expect(!s_compare, 1))
         return F(cpu, rc::ld32(args));
-    if (s_mode == 0)
-        return translated(app, cpu, args, address, guest);
     return compared<F, R>(name, app, cpu, args, address, guest);
 }
 
@@ -626,8 +611,7 @@ NFSC_BANK_LIBRARY(8986b5, productAtMost, noRegions)
 
 void installLibrary()
 {
-    s_mode = pf::Config::getBool("banklib_native", true) ? (pf::Config::getBool("shadow_banklib", false) ? 2 : 1)
-                                                         : 0;
+    s_compare = pf::Config::getBool("shadow_banklib", false);
 }
 
 void logShadow()

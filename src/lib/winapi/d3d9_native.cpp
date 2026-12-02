@@ -55,27 +55,6 @@ enum : uint32_t
     SamplerWords = offsetof(FixedState, samplerStates) / 4
 };
 
-// Runs take only the device state words and registers written since the last run, unless native_sync=0.
-bool deltaSync()
-{
-    static const bool s_delta = pf::Config::getBool("native_sync", true);
-    return s_delta;
-}
-
-// Production runs write a draw's new constant blocks into the frame directly, unless native_blocks=0.
-bool directBlocks()
-{
-    static const bool s_direct = pf::Config::getBool("native_blocks", true);
-    return s_direct;
-}
-
-// A run's draw takes the previous draw's effect state when nothing it is made of changed, unless native_reuse=0.
-bool stateReuse()
-{
-    static const bool s_reuse = pf::Config::getBool("native_reuse", true);
-    return s_reuse;
-}
-
 // A run end's state writes, made on the device.
 struct DeviceWrites
 {
@@ -354,7 +333,8 @@ void Run::syncState(bool delta)
 
 void Run::begin(Device* device, Pass* pass, bool direct, bool compactCheck)
 {
-    const bool delta = deltaSync() && device == m_seen;
+    // Runs take only the device state words and registers written since the last run.
+    const bool delta = device == m_seen;
     if (device != m_device)
         m_synced = false;
     m_device = device;
@@ -477,7 +457,8 @@ bool Run::build(DWORD type, UINT vertices, UINT startIndex, UINT count, NativeGe
     const uint8_t bias = render::vertexProgram(render::VertexProgram(source.programs.vertexProgram)).biasRegister;
     inputs.bias = bias != render::NoBias ? floatBits(m_vertex[4 * bias]) : 0;
     memcpy(inputs.textures, source.textures, sizeof(inputs.textures));
-    if (stateReuse() && m_stateValid && memcmp(&inputs, &m_stateKey, sizeof(inputs)) == 0)
+    // A run's draw takes the previous draw's effect state when nothing it is made of changed.
+    if (m_stateValid && memcmp(&inputs, &m_stateKey, sizeof(inputs)) == 0)
     {
         draw.state = m_lastState;
         draw.test[0] = m_lastTest[0];
@@ -518,7 +499,7 @@ bool Run::build(DWORD type, UINT vertices, UINT startIndex, UINT count, NativeGe
     if (!same)
     {
         // Production runs write new blocks straight into the frame (Device::nativeDraw).
-        if (m_mode != Emit || !directBlocks())
+        if (m_mode != Emit)
             writeBlocks(&blocks, draw.vertexFloats ? m_vertexBlock : nullptr,
                         draw.fragmentFloats ? m_fragmentBlock : nullptr);
         memcpy(m_blockKey, key, sizeof(key));
@@ -631,10 +612,7 @@ bool Run::drawIndexed(WinApplication* app, x86::CPU& cpu, DWORD type, UINT verti
     if (m_mode == Emit)
     {
         pf::layers::count(pf::layers::CountNativeDraws);
-        if (directBlocks())
-            m_device->nativeDraw(app, cpu, geometry, m_textures, draw, writeBlocks, &blocks);
-        else
-            m_device->nativeDraw(app, cpu, geometry, m_textures, draw);
+        m_device->nativeDraw(app, cpu, geometry, m_textures, draw, writeBlocks, &blocks);
         return true;
     }
     Kept kept;
@@ -706,7 +684,7 @@ void Run::end(WinApplication* app, x86::CPU& cpu)
     m_pendingMask = m_uncommitted = 0;
     DeviceWrites writes{ m_device, app, cpu };
     // Every word that is not touched still equals the device's.
-    if (deltaSync() && touchLogged())
+    if (touchLogged())
     {
         endTouched(writes);
     }

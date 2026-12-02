@@ -3,6 +3,7 @@
 // (programs, fixed function, alpha test, blend factor, constants) before the frame is drawn.
 
 #include <winapi/d3d9_internal.h>
+#include <winapi/d3d9_envcache.h>
 #if NFSC_RENDER_CHECK
 #include <winapi/d3d9_native.h>
 #endif
@@ -351,6 +352,7 @@ private:
                        ? uint8_t(m_viewIndex[state.view - 1] + 1) : 0;
     }
     uint32_t                        m_viewIndex[ViewSlots] = {};
+    uint8_t                         m_viewSlot[render::MaxViews] = {};     // per frame block: its slot, 0xff none
 #if NFSC_RENDER_CHECK
     struct CheckCounts
     {
@@ -575,6 +577,9 @@ void effectState(const EffectSource& source, render::DrawState& state, float tes
         state.vertexProgram = gpuProgram;
         state.view = uint8_t(gpu);
     }
+    // The HUD line mesh from map-space points.
+    if (rs[MapTransformState] == 1 && effect.vertexProgram == render::VpFeMask)
+        state.vertexProgram = render::VpFeMaskMap;
     const render::FragmentProgramInfo& info = render::fragmentProgram(render::FragmentProgram(effect.fragmentProgram));
     for (uint32_t i = 0; i < info.samplers && i < render::MaxSamplers; ++i)
     {
@@ -667,13 +672,12 @@ BlendFactorDraw Resolver::finish(render::DrawState& state, const float test[2], 
                                  const float* vertexRegisters, bool count)
 {
     // A test that discards nothing: the program without it (the draw becomes opaque to the GPU).
-    static const bool s_elide = pf::Config::getBool("alpha_test_elide", true);
-    if (state.alphaTest && (s_elide || pf::perf::enabled()))
+    if (state.alphaTest)
     {
         const AlphaResult result = alphaTestResult(vertexStorage, draw, test, vertexRegisters);
         if (count)
             ++m_alphaCounts[result];
-        if (s_elide && result == AlphaElided)
+        if (result == AlphaElided)
             state.alphaTest = 0;
     }
     const render::FragmentProgramInfo& fragment =
@@ -1267,6 +1271,7 @@ void Resolver::resolve(render::Frame& f)
     m_vertexBlockValid = m_fragmentBlockValid = false;
     for (uint32_t& index : m_viewIndex)
         index = render::MaxViews;
+    memset(m_viewSlot, 0xff, sizeof(m_viewSlot));
     bool full = false;
     const uint32_t* w = f.commands;
     const uint32_t* end = w + f.commandCount;
@@ -1413,11 +1418,15 @@ void Resolver::resolve(render::Frame& f)
             if (block)
             {
                 memcpy(block, w, render::ViewRegisters * 16);
+                m_viewSlot[f.viewCount] = uint8_t(a < ViewSlots ? a : 0xff);
                 f.views[f.viewCount++] = offset;
             }
             w += render::ViewRegisters * 4;
             break;
         }
+        case CmdEnvCapture:
+            w = envcache::capture(f, w, m_viewSlot);
+            break;
         default:
             pf::fatal("d3d9: frame %u: bad command 0x%08x", f.index, header);
         }

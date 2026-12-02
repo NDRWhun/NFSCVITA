@@ -1,12 +1,11 @@
 // Native model submission into the renderer's draw list: eViewPlatInterface::Render (0x729320) with the record
-// writes of eDataRender::Init (0x727930) and the replacement texture swaps of its model. Setting native_submit=0
-// turns it off; the translated body runs then, and for the shadow pass and texture lookups it cannot make.
+// writes of eDataRender::Init (0x727930) and the replacement texture swaps of its model. The translated body runs for
+// the shadow pass and texture lookups it cannot make.
 
 #include "hot.h"
 #include "scenery.h"
 
 #include <native.h>
-#include <platform/config.h>
 #include <recomp.h>
 
 namespace nfsc
@@ -46,25 +45,9 @@ enum : x86::reg32
     SwapFlag            = 0x2000000
 };
 
-int s_enabled = -1;
-
-bool enabled()
-{
-    if (s_enabled < 0)
-        s_enabled = pf::Config::getBool("native_submit", true) ? 1 : 0;
-    return s_enabled != 0;
-}
-
 x86::reg32 arg(const x86::CPU& cpu, int index)
 {
     return rc::ld32(cpu.esp + 4 + 4 * index);
-}
-
-// The guest data of the meshes ahead is requested while the current one is tested and recorded (submit_prefetch=1).
-bool prefetchAhead()
-{
-    static const bool s_prefetch = pf::Config::getBool("submit_prefetch", true);
-    return s_prefetch;
 }
 
 void prefetch(x86::reg32 address)
@@ -257,11 +240,6 @@ namespace native
 void sub_729320(win32::WinApplication* app, x86::CPU& cpu)
 {
     scenery::Recorded recorded(0x729320, cpu, 6, true);
-    if (!enabled())
-    {
-        sub_729320_guest(app, cpu);
-        return;
-    }
     const x86::reg32 view = cpu.ecx;
     const x86::reg32 model = arg(cpu, 0);
     const x86::reg32 matrix = arg(cpu, 1);
@@ -285,8 +263,8 @@ void sub_729320(win32::WinApplication* app, x86::CPU& cpu)
     Swap swaps[MaxSwaps];
     const uint32_t swapCount = applyReplacements(model, swaps);
     const x86::reg32 meshes = rc::ld32(info + 0x10);
-    const bool ahead = prefetchAhead();
-    if (ahead && x86::sreg32(meshes) > 1)
+    // The guest data of the meshes ahead is requested while the current one is tested and recorded.
+    if (x86::sreg32(meshes) > 1)
     {
         const x86::reg32 next = rc::ld32(info + 0x14) + MeshSize;
         prefetch(next);
@@ -295,8 +273,7 @@ void sub_729320(win32::WinApplication* app, x86::CPU& cpu)
     }
     for (x86::reg32 i = 0; x86::sreg32(i) < x86::sreg32(rc::ld32(info + 0x10)) && x86::sreg32(meshes) > 0; ++i)
     {
-        if (ahead)
-            prefetchMeshes(info, solid, i, rc::ld32(info + 0x10));
+        prefetchMeshes(info, solid, i, rc::ld32(info + 0x10));
         const x86::reg32 mesh = rc::ld32(info + 0x14) + i * MeshSize;
         x86::reg32 effect = rc::ld32(mesh + 0x34);
         if (const x86::reg32 overrides = rc::ld32(info + 0x1c))

@@ -194,9 +194,6 @@ uint32_t s_lastCallbackStart = 0;
 uint32_t s_lastCallbackEnd = 0;
 uint32_t s_secondLastCallbackEnd = 0;
 bool     s_lastStartWasGpuDone = false;
-// Setting flip_wait: the vblanks a frame is shown for count from the vblank that shows it (true), or from the previous
-// callback's wait (sceDisplayWaitVblankStartMulti). Set before the display queue starts.
-bool     s_waitFromFlip = true;
 
 uint32_t later(uint32_t a, uint32_t b)
 {
@@ -290,17 +287,10 @@ void displayCallback(const void* data)
         sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND);
     }
     const uint32_t vblanks = display->vblanks ? display->vblanks : 1;
-    if (s_waitFromFlip)
-    {
-        // The vblank that shows the buffer and vblanks - 1 more: the next buffer shows vblanks after this one, also
-        // after a late frame (the multi wait counts from its own previous call).
-        for (uint32_t i = 0; i < vblanks; ++i)
-            sceDisplayWaitVblankStart();
-    }
-    else
-    {
-        sceDisplayWaitVblankStartMulti(vblanks);
-    }
+    // The vblank that shows the buffer and vblanks - 1 more: the next buffer shows vblanks after this one, also after
+    // a late frame (a multi wait would count from its own previous call).
+    for (uint32_t i = 0; i < vblanks; ++i)
+        sceDisplayWaitVblankStart();
     if (perfOn)
     {
         const uint32_t end = perf::now();
@@ -455,7 +445,6 @@ struct Device::Impl
 
 bool Device::Impl::initCore()
 {
-    s_waitFromFlip = strcasecmp(Config::getString("flip_wait", "flip"), "call") != 0;
     SceGxmInitializeParams init;
     memset(&init, 0, sizeof(init));
     init.flags = 0;
@@ -1316,6 +1305,11 @@ void Device::waitFrame(uint32_t index)
     m_impl->frames.waitFrame(index);
 }
 
+void Device::displayCall(bool running)
+{
+    m_impl->frames.displayCall(running);
+}
+
 render::TextureStorage* Device::backBufferTexture(render::Frame* frame)
 {
     return m_impl->frames.backBufferTexture(frame);
@@ -1360,16 +1354,22 @@ render::BufferStorage* Device::createBuffer(uint32_t size)
 
 void Device::release(render::TextureStorage* texture)
 {
+    if (texture)
+        render::logRelease(texture);
     m_impl->frames.release(texture);
 }
 
 void Device::release(render::DepthStorage* depth)
 {
+    if (depth)
+        render::logRelease(depth);
     m_impl->frames.release(depth);
 }
 
 void Device::release(render::BufferStorage* buffer)
 {
+    if (buffer)
+        render::logRelease(buffer);
     m_impl->frames.release(buffer);
 }
 

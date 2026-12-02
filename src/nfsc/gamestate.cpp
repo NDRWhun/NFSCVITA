@@ -25,7 +25,37 @@ namespace nfsc
 namespace
 {
 
-pf::LwMutex s_gameStateLock("game_state", true);
+// Every shared lock (guestlock.h), registered as it is constructed (the table is constant-initialised).
+const int MaxSharedLocks = 48;
+SharedLock* s_sharedLocks[MaxSharedLocks] = {};
+std::atomic<int> s_sharedLockCount{0};
+
+}
+
+SharedLock::SharedLock(const char* name)
+    :   m_name(name)
+    ,   m_mutex(name, true)
+{
+    const int index = s_sharedLockCount.fetch_add(1, std::memory_order_relaxed);
+    if (index < MaxSharedLocks)
+        s_sharedLocks[index] = this;
+}
+
+const SharedLock* sharedLockHeld(const x86::CPU& cpu)
+{
+    const int count = std::min(MaxSharedLocks, s_sharedLockCount.load(std::memory_order_relaxed));
+    for (int i = 0; i < count; ++i)
+    {
+        if (s_sharedLocks[i] && s_sharedLocks[i]->heldBy(cpu))
+            return s_sharedLocks[i];
+    }
+    return nullptr;
+}
+
+namespace
+{
+
+SharedLock s_gameStateLock("game_state");
 // perf_log: thread block of the outermost holder (0: none), its pf::perf::Holder kind + 1 (top byte) with its guest
 // thread id, and the outermost takes so far.
 std::atomic<x86::reg32> s_stateHolder{0};
@@ -51,13 +81,14 @@ public:
     {
         if (!m_locked)
             return;
-        // section_copy_late: the lists may not change under the game thread's copy.
+        // The lists may not change under the game thread's section list copy.
         if (display::onDisplayThread(cpu))
             sections::waitCopy();
         if (display::onDisplayThread(cpu) && !rc::ld32(cpu.efs + win32::teb::HostLock))
             lockOnDisplay(app, cpu);
         else
-            lockReleasingContext(s_gameStateLock, app, cpu);
+            lockReleasingContext(s_gameStateLock.mutex(), app, cpu);
+        s_gameStateLock.acquired(cpu);
         if (!pf::perf::enabled())
             return;
         if (display::concurrent())
@@ -106,7 +137,7 @@ private:
 
     static void lockOnDisplay(win32::WinApplication* app, const x86::CPU& cpu)
     {
-        if (s_gameStateLock.tryLock())
+        if (s_gameStateLock.mutex().tryLock())
             return;
         const bool timed = pf::perf::enabled();
         if (timed)
@@ -117,7 +148,7 @@ private:
         wait.guestId = holder & 0xffffff;
         const uint32_t takes = s_stateTakes.load(std::memory_order_relaxed);
         const uint32_t start = pf::perf::now();
-        lockReleasingContext(s_gameStateLock, app, cpu);
+        lockReleasingContext(s_gameStateLock.mutex(), app, cpu);
         if (!timed)
             return;
         s_displayWaiting.store(false, std::memory_order_relaxed);
@@ -142,16 +173,12 @@ void starting()
     if (!s_displaySeed)
         s_displaySeed = new win32::MemMap(16);
     rc::st32(s_displaySeed->getBlockStart(), rc::ld32(RandomSeed));
-    if (sections::lateCopy())
-        sections::beginLateCopy();
-    else
-        sections::copyForDisplay();
+    sections::beginLateCopy();
 }
 
 void started()
 {
-    if (sections::lateCopy())
-        sections::copyForDisplay();
+    sections::copyForDisplay();
 }
 
 }
@@ -228,56 +255,38 @@ NFSC_GAME_STATE_LOCKED(7a3160)
 namespace
 {
 
-// collider_lock: a car's collider (its instance cache list at +0x5c and the caches' face vectors) is rebuilt by the
-// sim (RigidBody::UpdateCollider -> WCollider::Refresh; InvalidateAllCachedData, also per collider from
+// A car's collider (its instance cache list at +0x5c and the caches' face vectors) is rebuilt by the sim
+// (RigidBody::UpdateCollider -> WCollider::Refresh; InvalidateAllCachedData, also per collider from
 // InvalidateIntersectingColliders) while the display call's car shadow and Render walk it (WWorldPos::FindClosestFace
-// -> FindClosestFaceInternal, whose loops end on cursor == end, reloading the end).
-// 1: a lock per collider (16 recursive stripes by the collider's address), taken by those writers on the game thread
-// while a display call runs beside it and by the display thread's FindClosestFace; 2: the game state lock instead.
-enum ColliderMode { ColliderOff, ColliderStripes, ColliderStateLock };
+// -> FindClosestFaceInternal, whose loops end on cursor == end, reloading the end; a list rebuilt under it is read
+// past its end). A lock per collider (16 recursive stripes by the collider's address), taken by those writers on the
+// game thread while a display call runs beside it and by the display thread's FindClosestFace. The game thread waits
+// for a stripe with the execution lock released (the display thread may need it inside FindClosestFace).
 const int ColliderStripeCount = 16;
-pf::LwMutex* s_colliderStripes[ColliderStripeCount];
 
-int colliderMode()
+SharedLock& colliderStripe(x86::reg32 collider)
 {
-    static const int s_mode = []
+    static SharedLock* const* const s_stripes = []
     {
-        const int mode = std::max(0, std::min(2, pf::Config::getInt("collider_lock", 1)));
-        if (mode == ColliderStripes)
-        {
-            for (pf::LwMutex*& stripe : s_colliderStripes)
-                stripe = new pf::LwMutex("collider", true);
-        }
-        return mode;
+        static SharedLock* stripes[ColliderStripeCount];
+        for (SharedLock*& stripe : stripes)
+            stripe = new SharedLock("collider");
+        return stripes;
     }();
-    return s_mode;
-}
-
-pf::LwMutex& colliderStripe(x86::reg32 collider)
-{
-    return *s_colliderStripes[((collider >> 3) * 2654435761u) >> 28];
+    return *s_stripes[((collider >> 3) * 2654435761u) >> 28];
 }
 
 // Runs a writer of the collider at thisAddress (thiscall: ecx) on the game thread.
-void colliderWriter(win32::WinApplication* app, x86::CPU& cpu, win32::MethodPtr guest, x86::reg32 function)
+void colliderWriter(win32::WinApplication* app, x86::CPU& cpu, win32::MethodPtr guest)
 {
-    const int mode = colliderMode();
     // The game thread starts and ends display calls itself, so the flag cannot change during the call.
-    if (mode == ColliderOff || !display::concurrent() || display::onDisplayThread(cpu))
+    if (!display::concurrent() || display::onDisplayThread(cpu))
     {
         guest(app, cpu);
         return;
     }
-    if (mode == ColliderStateLock)
-    {
-        const StateLockGuard guard(app, cpu, function);
-        guest(app, cpu);
-        return;
-    }
-    pf::LwMutex& stripe = colliderStripe(cpu.ecx);
-    stripe.lock();
+    const SharedLockGuard guard(colliderStripe(cpu.ecx), app, cpu);
     guest(app, cpu);
-    stripe.unlock();
 }
 
 }
@@ -294,17 +303,17 @@ namespace native
 // and the instance lists), InvalidateAllCachedData.
 void sub_816ac0(win32::WinApplication* app, x86::CPU& cpu)
 {
-    colliderWriter(app, cpu, &sub_816ac0_guest, 0x816ac0);
+    colliderWriter(app, cpu, &sub_816ac0_guest);
 }
 
 void sub_816bf0(win32::WinApplication* app, x86::CPU& cpu)
 {
-    colliderWriter(app, cpu, &sub_816bf0_guest, 0x816bf0);
+    colliderWriter(app, cpu, &sub_816bf0_guest);
 }
 
 void sub_812440(win32::WinApplication* app, x86::CPU& cpu)
 {
-    colliderWriter(app, cpu, &sub_812440_guest, 0x812440);
+    colliderWriter(app, cpu, &sub_812440_guest);
 }
 
 // WWorldPos::FindClosestFace(WCollider const*, ...): on the display thread, under the collider's lock; the game
@@ -312,23 +321,14 @@ void sub_812440(win32::WinApplication* app, x86::CPU& cpu)
 // list.
 void sub_817060(win32::WinApplication* app, x86::CPU& cpu)
 {
-    const int mode = colliderMode();
     const x86::reg32 collider = rc::ld32(cpu.esp + 4);
-    if (mode == ColliderOff || !collider || !display::onDisplayThread(cpu))
+    if (!collider || !display::onDisplayThread(cpu))
     {
         sub_817060_guest(app, cpu);
         return;
     }
-    if (mode == ColliderStateLock)
-    {
-        const StateLockGuard guard(app, cpu, 0x817060);
-        sub_817060_guest(app, cpu);
-        return;
-    }
-    pf::LwMutex& stripe = colliderStripe(collider);
-    stripe.lock();
+    const SharedLockGuard guard(colliderStripe(collider), app, cpu);
     sub_817060_guest(app, cpu);
-    stripe.unlock();
 }
 
 }

@@ -6,9 +6,9 @@
 // the start of its first event flush, after its timers, input and sim event (2). The game thread waits for it at that
 // barrier, and earlier where it would change what the update uses (other audio updates, load completions, unloads).
 // EAXAemsManager::Update, the sound bank loader inside it, runs on the game thread at the hand-over, before the rest
-// of the update starts (on the update's usual path only its pause timing comes before it). audio_lock_batch=1 (the
-// default) makes MainLoop's race-frame update, on either thread, take the audio System lock once and hold it to its
-// end; it is free while the update blocks on something else.
+// of the update starts (on the update's usual path only its pause timing comes before it). MainLoop's race-frame
+// update, on either thread, takes the audio System lock once and holds it to its end; it is free while the update
+// blocks on something else.
 
 #include <lib/winapp.h>
 #include <platform/perf.h>

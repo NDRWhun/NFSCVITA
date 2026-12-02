@@ -1,0 +1,24 @@
+// FE mask (femask_v.cg) for the HUD line mesh drawn from map-space points (setting fatline_gpu): the vertices hold
+// the map-space point (x, y) and its colour selector (z: 1 or 0) instead of the screen position, colour and texture
+// coordinates the game computes per vertex. c0-c3 WorldViewProj as in femask_v; c4-c5 take the point to the position
+// before it (the screen matrix and the window scale), c6-c7 to the mask texture coordinate (the map matrix, origin and
+// scale); c8 and c9.xy are the colour (the vertex input of the D3DCOLOR) and first texture coordinate of selector 1,
+// c10 and c9.zw those of selector 0.
+
+void main(
+    float4 aPosition,
+    uniform float4 uC[11],
+    float4 out vPosition : POSITION,
+    float4 out vColor : COLOR0,
+    float2 out vTex0 : TEXCOORD0,
+    float2 out vTex1 : TEXCOORD1)
+{
+    float3 p = float3(aPosition.xy, 1.0);
+    float4 position = float4(dot(p, uC[4].xyz), dot(p, uC[5].xyz), 1.0, 1.0);
+    bool odd = aPosition.z > 0.5;
+    float4 color = odd ? uC[8] : uC[10];
+    vPosition = float4(dot(position, uC[0]), dot(position, uC[1]), dot(position, uC[2]), dot(position, uC[3]));
+    vColor = saturate(color.zyxw * float4(2.0, 2.0, 2.0, 1.0));
+    vTex0 = odd ? uC[9].xy : uC[9].zw;
+    vTex1 = float2(dot(p, uC[6].xyz), dot(p, uC[7].xyz));
+}

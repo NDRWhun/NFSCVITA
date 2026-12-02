@@ -28,7 +28,6 @@ namespace nfsc
 void sub_43c670_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_6b5650_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_6b7930_guest(win32::WinApplication* app, x86::CPU& cpu);
-void sub_8d3750_guest(win32::WinApplication* app, x86::CPU& cpu);
 
 namespace
 {
@@ -100,50 +99,6 @@ void copy(x86::reg32 destination, x86::reg32 source, x86::reg32 count)
         sceClibMemmove(rc::host(destination), rc::host(source), count);
 }
 
-// shadow_memcpy=1: 0x8d3750 runs translated and native on the same memory and compares the bytes and registers.
-int s_memcpySetting = -1;
-int s_memcpyCompared = 0;
-int s_memcpyDiffer = 0;
-
-void copyShadow(win32::WinApplication* app, x86::CPU& cpu, x86::reg32 destination, x86::reg32 source,
-                x86::reg32 count)
-{
-    // The buffers and the rewritten guest memory need the execution lock, also on the parallel mixer thread.
-    const win32::HoldContext hold(*app, cpu);
-    static std::vector<uint8_t> before, guest;
-    // The destination, or both ranges when they overlap.
-    const bool overlap = destination < source ? source - destination < count : destination - source < count;
-    const x86::reg32 low = overlap && source < destination ? source : destination;
-    const uint32_t span = overlap ? (destination > source ? destination : source) + count - low : count;
-    before.assign(rc::host(low), rc::host(low) + span);
-    x86::CPU guestCpu = cpu;
-    sub_8d3750_guest(app, guestCpu);
-    guest.assign(rc::host(low), rc::host(low) + span);
-    memcpy(rc::host(low), before.data(), span);
-    copy(destination, source, count);
-    ++s_memcpyCompared;
-    uint32_t bad = 0, first = 0;
-    for (uint32_t k = 0; k < span; ++k)
-    {
-        if (guest[k] != rc::host(low)[k] && bad++ == 0)
-            first = k;
-    }
-    const bool registers = guestCpu.eax != destination + count || guestCpu.edx != source + count || guestCpu.ecx != 0
-                        || guestCpu.ebx != cpu.ebx || guestCpu.esi != cpu.esi || guestCpu.edi != cpu.edi
-                        || guestCpu.ebp != cpu.ebp || guestCpu.esp != cpu.esp + 4;
-    if (bad || registers)
-    {
-        ++s_memcpyDiffer;
-        pf::logInfo("shadow_memcpy: call %d (0x%08x <- 0x%08x, %u bytes): %u bytes differ (first 0x%08x)%s",
-                    s_memcpyCompared, destination, source, count, bad, low + first,
-                    registers ? ", registers differ" : "");
-    }
-    if (s_memcpyCompared % 10000 == 0)
-        pf::logInfo("shadow_memcpy: %d calls compared, %d differ", s_memcpyCompared, s_memcpyDiffer);
-    memcpy(rc::host(low), guest.data(), span);
-    cpu = guestCpu;
-}
-
 }
 
 namespace native
@@ -203,18 +158,11 @@ void sub_6b7930(win32::WinApplication* app, x86::CPU& cpu)
 
 // memcpy of the movie and audio libraries (cdecl: destination, source, count): returns eax = destination + count,
 // edx = source + count, ecx = 0; ebx, esi, edi and ebp are kept.
-void sub_8d3750(win32::WinApplication* app, x86::CPU& cpu)
+void sub_8d3750(win32::WinApplication*, x86::CPU& cpu)
 {
     const x86::reg32 destination = rc::ld32(cpu.esp + 4);
     const x86::reg32 source = rc::ld32(cpu.esp + 8);
     const x86::reg32 count = rc::ld32(cpu.esp + 12);
-    if (s_memcpySetting < 0)
-        s_memcpySetting = pf::Config::getBool("shadow_memcpy", false) ? 1 : 0;
-    if (s_memcpySetting)
-    {
-        copyShadow(app, cpu, destination, source, count);
-        return;
-    }
     copy(destination, source, count);
     cpu.eax = destination + count;
     cpu.edx = source + count;

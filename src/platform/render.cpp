@@ -63,7 +63,7 @@ const EffectVertex s_effectVertex[VpWorldGpu - VpFe] = {
     { "rvm_v", 0 }, { "caster_v", 4 }, { "casterdepth_v", 4 }, { "depth_v", 4 }, { "depthskinned_v", 68 },
     { "motionblur_v", 0 }, { "carnm1_v", 24, 0, NoBias, ProgramFog }, { "glass1_v", 8, 0, NoBias, ProgramFog },
     { "flare1_v", 7 }, { "road1_v", 10, 0, NoBias, ProgramFog }, { "world1_v", 12, 0, NoBias, ProgramFog },
-    { "worldnm1_v", 11, 0, NoBias, ProgramFog }, { "ucap1_v", 80 },
+    { "worldnm1_v", 11, 0, NoBias, ProgramFog }, { "ucap1_v", 80 }, { "femaskmap_v", 11 },
 };
 
 // GPU transform programs in enum order: the program each replaces, its name, the first WorldViewProj register and
@@ -380,6 +380,54 @@ void* allocateVertices(Frame& frame, uint32_t bytes)
         return nullptr;
     frame.vertexBytes = start + bytes;
     return frame.vertices + start;
+}
+
+namespace
+{
+
+const void* s_releases[ReleaseLogSize];
+uint32_t s_releaseCount = 0;
+std::atomic<bool> s_releaseLock{false};
+
+struct ReleaseLock
+{
+    ReleaseLock()
+    {
+        while (s_releaseLock.exchange(true, std::memory_order_acquire))
+        {
+        }
+    }
+    ~ReleaseLock() { s_releaseLock.store(false, std::memory_order_release); }
+};
+
+}
+
+void logRelease(const void* resource)
+{
+    const ReleaseLock lock;
+    s_releases[s_releaseCount % ReleaseLogSize] = resource;
+    ++s_releaseCount;
+}
+
+uint32_t releaseCount()
+{
+    const ReleaseLock lock;
+    return s_releaseCount;
+}
+
+uint32_t readReleases(uint32_t from, const void** out, uint32_t* count)
+{
+    const ReleaseLock lock;
+    const uint32_t now = s_releaseCount;
+    if (now - from > ReleaseLogSize)
+    {
+        *count = ~0u;
+        return now;
+    }
+    for (uint32_t n = from; n != now; ++n)
+        out[n - from] = s_releases[n % ReleaseLogSize];
+    *count = now - from;
+    return now;
 }
 
 }}

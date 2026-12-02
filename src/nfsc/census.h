@@ -49,6 +49,12 @@ bool recordsFrames();
 void displayThreadStarted();
 void overlapStart();
 void overlapEnd();
+// display_overlap=4: the call starts before MainLoop's FEManager::Update and its front end layer waits for that update,
+// so the update's writes conflict only with the display thread's reads before that wait, and the reads after it only
+// with the game thread's writes after the update. Game thread around the update (frontEndUpdate(true), (false)) beside a
+// call; display thread once its front end wait has seen the update end.
+void frontEndUpdate(bool start);
+void frontEndWaited();
 // display_census=5 in the census build, with audio_parallel: while an audio update runs on the audio thread, lines the
 // audio thread reads and the game thread writes are conflicts, and in every second update lines the game thread reads
 // and the audio thread writes; reported as with 4. Audio thread, once at its start; game thread as an update starts

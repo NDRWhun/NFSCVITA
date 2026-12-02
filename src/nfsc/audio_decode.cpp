@@ -27,21 +27,7 @@ void sub_8aa220_guest(win32::WinApplication* app, x86::CPU& cpu);
 namespace
 {
 
-// mixer_native, read once; a relaxed flag instead of a guarded static (no barrier per call).
-std::atomic<int> s_native{-1};
-
 shadow::Group s_shadow("shadow_mixer");
-
-bool useNative()
-{
-    int enabled = s_native.load(std::memory_order_relaxed);
-    if (enabled < 0)
-    {
-        enabled = pf::Config::getBool("mixer_native", true) ? 1 : 0;
-        s_native.store(enabled, std::memory_order_relaxed);
-    }
-    return enabled != 0;
-}
 
 void runGuest(void (*function)(win32::WinApplication*, x86::CPU&), win32::WinApplication* app, x86::CPU& cpu)
 {
@@ -229,13 +215,8 @@ namespace native
 {
 
 // Multiplies two integer audio controls and rounds their scaled float result to an integer.
-void sub_898423(win32::WinApplication* app, x86::CPU& cpu)
+void sub_898423(win32::WinApplication*, x86::CPU& cpu)
 {
-    if (!useNative())
-    {
-        runGuest(sub_898423_guest, app, cpu);
-        return;
-    }
     const x86::reg32 controls = rc::ld32(cpu.esp + 4);
     double value = double(x86::sreg32(rc::ld32(controls + 8))) * double(x86::sreg32(rc::ld32(controls + 4)));
     value *= double(rc::ldf32(controls));
@@ -246,13 +227,8 @@ void sub_898423(win32::WinApplication* app, x86::CPU& cpu)
 }
 
 // Multiplies integer audio controls and rounds their scaled float result to an integer.
-void sub_8983f4(win32::WinApplication* app, x86::CPU& cpu)
+void sub_8983f4(win32::WinApplication*, x86::CPU& cpu)
 {
-    if (!useNative())
-    {
-        runGuest(sub_8983f4_guest, app, cpu);
-        return;
-    }
     const x86::reg32 controls = rc::ld32(cpu.esp + 4);
     const x86::reg32 count = rc::ld8(controls);
     double value = x86::sreg32(rc::ld32(controls + 8));
@@ -269,13 +245,8 @@ void sub_8983f4(win32::WinApplication* app, x86::CPU& cpu)
 }
 
 // Computes the engine sample index using the guest integer rounding and fractional sign.
-void sub_536bf0(win32::WinApplication* app, x86::CPU& cpu)
+void sub_536bf0(win32::WinApplication*, x86::CPU& cpu)
 {
-    if (!useNative())
-    {
-        runGuest(sub_536bf0_guest, app, cpu);
-        return;
-    }
     const double value = rc::ldf32(cpu.esp + 4);
     const x86::sreg32 integer = x86::fistInteger<x86::sreg32>(x86::roundIntegral(value, cpu.fpu.control.rc));
     const float fraction = float(value - double(integer));
@@ -289,7 +260,7 @@ void sub_536bf0(win32::WinApplication* app, x86::CPU& cpu)
 void sub_8ab884(win32::WinApplication* app, x86::CPU& cpu)
 {
     const x86::reg32 state = rc::ld32(cpu.esp + 4);
-    if (!useNative() || x86::sreg32(rc::ld32(state + 0x38)) <= 0 || rc::ld8(0xbc6e88))
+    if (x86::sreg32(rc::ld32(state + 0x38)) <= 0 || rc::ld8(0xbc6e88))
     {
         runGuest(sub_8ab884_guest, app, cpu);
         return;
@@ -555,11 +526,6 @@ static void engineSamples(win32::WinApplication*, x86::CPU& cpu)
 // each call with the translated body (the object, the argument slots and the output; eax and edx are dead).
 void sub_537310(win32::WinApplication* app, x86::CPU& cpu)
 {
-    if (!useNative())
-    {
-        runGuest(sub_537310_guest, app, cpu);
-        return;
-    }
     if (!s_shadow.active())
     {
         engineSamples(app, cpu);
@@ -578,7 +544,7 @@ void sub_537310(win32::WinApplication* app, x86::CPU& cpu)
 void sub_8aa340(win32::WinApplication* app, x86::CPU& cpu)
 {
     x86::reg32 count = rc::ld32(cpu.esp + 4);
-    if (!useNative() || x86::sreg32(count) <= 0)
+    if (x86::sreg32(count) <= 0)
     {
         runGuest(sub_8aa340_guest, app, cpu);
         return;
@@ -608,7 +574,7 @@ void sub_8aa340(win32::WinApplication* app, x86::CPU& cpu)
 void sub_8b70b0(win32::WinApplication* app, x86::CPU& cpu)
 {
     const x86::reg32 count = rc::ld32(cpu.esp + 4);
-    if (!useNative() || x86::sreg32(count) < 0)
+    if (x86::sreg32(count) < 0)
     {
         runGuest(sub_8b70b0_guest, app, cpu);
         return;
@@ -695,13 +661,8 @@ void sub_8b70b0(win32::WinApplication* app, x86::CPU& cpu)
 }
 
 // Interpolates mono samples with a 16-bit fractional source position.
-void sub_8abbb2(win32::WinApplication* app, x86::CPU& cpu)
+void sub_8abbb2(win32::WinApplication*, x86::CPU& cpu)
 {
-    if (!useNative())
-    {
-        runGuest(sub_8abbb2_guest, app, cpu);
-        return;
-    }
     const x86::reg32 count = rc::ld32(cpu.esp + 4);
     const x86::reg32 source = rc::ld32(cpu.esp + 8);
     const x86::reg32 destination = rc::ld32(cpu.esp + 12);
@@ -783,7 +744,7 @@ void sub_8b6d00(win32::WinApplication* app, x86::CPU& cpu)
     const x86::reg32 in = rc::ld32(cpu.esp + 12);
     const x86::reg32 out = rc::ld32(cpu.esp + 16);
     // The guest loop runs once for a count of zero; the coefficients stay outside the output.
-    if (!useNative() || count == 0 || count >= 0x10000000 || overlaps(out, uint64_t(count) * 4, state + 4, 8))
+    if (count == 0 || count >= 0x10000000 || overlaps(out, uint64_t(count) * 4, state + 4, 8))
     {
         runGuest(sub_8b6d00_guest, app, cpu);
         return;
@@ -809,7 +770,7 @@ void sub_8b6d00(win32::WinApplication* app, x86::CPU& cpu)
 void sub_8aa220(win32::WinApplication* app, x86::CPU& cpu)
 {
     x86::reg32 count = rc::ld32(cpu.esp + 4);
-    if (!useNative() || x86::sreg32(count) <= 0)
+    if (x86::sreg32(count) <= 0)
     {
         runGuest(sub_8aa220_guest, app, cpu);
         return;
@@ -846,13 +807,8 @@ void sub_8aa220(win32::WinApplication* app, x86::CPU& cpu)
 }
 
 // Decodes one 19-byte engine-audio block into 32 floating-point samples.
-void sub_536c40(win32::WinApplication* app, x86::CPU& cpu)
+void sub_536c40(win32::WinApplication*, x86::CPU& cpu)
 {
-    if (!useNative())
-    {
-        runGuest(sub_536c40_guest, app, cpu);
-        return;
-    }
     decodeBlock(cpu.ecx, cpu.esp + 4, cpu.eax, cpu.ecx, cpu.edx);
     cpu.esp += 8;
 }

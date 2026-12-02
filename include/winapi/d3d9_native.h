@@ -119,7 +119,7 @@ const float* nativeRegisters(const PassConstant& constant, float* scratch);
 uint32_t changes();
 // SetMatrix (matrix) or SetVectorArray of one vector on the effect owner.
 void setParameter(const void* owner, x86::reg32 handle, const float* values, bool matrix);
-// shadow_same_skip (check of effect_same_skip): at each draw, every constant of the pass whose registers are taken
+// shadow_same_skip (check of the same-value sets left unmarked): at each draw, every constant of the pass whose registers are taken
 // to hold its parameter's current value (unchanged version, registers not written since its upload) is compared with
 // the registers its parameter gives now. A result of one constant (run: of a native run, else of the effect layer).
 bool sameCheck();

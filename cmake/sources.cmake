@@ -9,6 +9,7 @@ set(NFSC_RENDER_SOURCES
 set(NFSC_D3D9_SOURCES
   src/lib/winapi/d3d9.cpp
   src/lib/winapi/d3d9_device.cpp
+  src/lib/winapi/d3d9_envcache.cpp
   src/lib/winapi/d3d9_native.cpp
   src/lib/winapi/d3d9_record.cpp
   src/lib/winapi/d3d9_resources.cpp
@@ -21,6 +22,7 @@ set(NFSC_PLATFORM_SOURCES
   ${NFSC_RENDER_SOURCES}
   src/platform/config.cpp
   src/platform/cores.cpp
+  src/platform/faulthandler.cpp
   src/platform/filesystem.cpp
   src/platform/hostheap.cpp
   src/platform/jobs.cpp

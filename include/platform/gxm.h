@@ -94,6 +94,10 @@ public:
     void release(render::BufferStorage* buffer);
     MemoryCounts memoryCounts();
 
+    // Display thread, setting gxm_list_handoff: a display call begins (true) or has ended (false). The core-2
+    // command list helper claims no range while a call runs, except while it waits for the GPU.
+    void displayCall(bool running);
+
 private:
     Device();
     ~Device();

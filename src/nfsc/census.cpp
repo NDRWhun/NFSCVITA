@@ -12,6 +12,7 @@
 #include <winapi/msvcr71.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -163,6 +164,11 @@ std::vector<uint8_t> s_readCounts;
 uint8_t* s_overlapReads = nullptr;
 uint8_t* s_mainWrites = nullptr;
 uint8_t* s_conflicts = nullptr;
+// display_overlap=4: the display thread's reads after its front end wait saw MainLoop's FEManager::Update end, and the
+// game thread's writes during that update (census.h).
+uint8_t* s_lateReads = nullptr;
+uint8_t* s_frontEndWrites = nullptr;
+std::atomic<bool> s_frontEndFinished{false};
 // display_census=4, in a second block when it fits: per line, the guest code that asked for the last malloc block
 // starting there (the code address above malloc's caller, the game's operator new).
 x86::reg32* s_mallocSites = nullptr;
@@ -632,7 +638,7 @@ void configure(const char* path)
 #ifdef NFSC_CENSUS_ACCESS
     if (s_mode == ModeOverlap || s_mode == ModeAudio)
     {
-        const SceSize bytes = SceSize((3 * s_lines + 0xfffff) & ~size_t(0xfffff));
+        const SceSize bytes = SceSize((5 * s_lines + 0xfffff) & ~size_t(0xfffff));
         const SceUID block = sceKernelAllocMemBlock("census_overlap", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, bytes, nullptr);
         void* base = nullptr;
         if (block < 0 || sceKernelGetMemBlockBase(block, &base) < 0)
@@ -641,10 +647,12 @@ void configure(const char* path)
             s_mode = 0;
             return;
         }
-        memset(base, 0, 3 * s_lines);
+        memset(base, 0, 5 * s_lines);
         s_overlapReads = static_cast<uint8_t*>(base);
         s_mainWrites = s_overlapReads + s_lines;
         s_conflicts = s_mainWrites + s_lines;
+        s_lateReads = s_conflicts + s_lines;
+        s_frontEndWrites = s_lateReads + s_lines;
         // Accessing code and malloc sites, when the memory is there.
         const SceSize namesBytes = SceSize((12 * s_lines + 0xfffff) & ~size_t(0xfffff));
         const SceUID names = sceKernelAllocMemBlock("census_names", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, namesBytes,
@@ -803,6 +811,7 @@ void startWindow(uint32_t reader, uint32_t writer)
     rc::g_censusWriterPcs = s_writerPcs;
     rc::g_censusWrites = s_mainWrites;
     rc::g_censusReads = s_overlapReads;
+    s_frontEndFinished.store(false, std::memory_order_relaxed);
     s_overlapActive = true;
 }
 
@@ -821,7 +830,9 @@ void endWindow()
     char where[160];
     for (size_t line = 0; line < s_lines; ++line)
     {
-        if (!s_overlapReads[line] || !s_mainWrites[line])
+        // Reads before the front end wait meet every write; reads after it only the writes after FEManager::Update.
+        const bool early = s_overlapReads[line] && (s_mainWrites[line] || s_frontEndWrites[line]);
+        if (!early && !(s_lateReads[line] && s_mainWrites[line]))
             continue;
         any = true;
         if (s_conflicts[line] == 0 && s_logged < LoggedConflicts)
@@ -841,6 +852,8 @@ void endWindow()
         ++s_conflictWindows;
     memset(s_overlapReads, 0, s_lines);
     memset(s_mainWrites, 0, s_lines);
+    memset(s_lateReads, 0, s_lines);
+    memset(s_frontEndWrites, 0, s_lines);
     if (s_windows % OverlapReportEvery == 0)
         writeConflicts();
 }
@@ -877,6 +890,29 @@ void overlapEnd()
 #ifdef NFSC_CENSUS_ACCESS
     if (s_mode == ModeOverlap)
         endWindow();
+#endif
+}
+
+void frontEndUpdate(bool start)
+{
+#ifdef NFSC_CENSUS_ACCESS
+    if (s_mode != ModeOverlap || !s_overlapActive)
+        return;
+    rc::g_censusWrites = start ? s_frontEndWrites : s_mainWrites;
+    if (!start)
+        s_frontEndFinished.store(true, std::memory_order_release);
+#else
+    (void)start;
+#endif
+}
+
+void frontEndWaited()
+{
+#ifdef NFSC_CENSUS_ACCESS
+    // Only once the update has really ended (not on a timeout, nor when the game thread let the layer go mid-update).
+    if (s_mode == ModeOverlap && rc::g_censusReads == s_overlapReads &&
+        s_frontEndFinished.load(std::memory_order_acquire))
+        rc::g_censusReads = s_lateReads;
 #endif
 }
 

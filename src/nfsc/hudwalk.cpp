@@ -1,4 +1,4 @@
-// The front end's render tree walk natively (hudwalk_native): FEngine::RenderGroup (0x5f7000, thiscall on the
+// The front end's render tree walk natively: FEngine::RenderGroup (0x5f7000, thiscall on the
 // engine: group, matrix, view matrix, context; ret 0x10) and FEngine::RenderObject (0x5f2860, thiscall: object,
 // matrix, context; ret 0xc), with the leaves they call inlined: the quaternion matrix (0x5eb430), the vector
 // transform (0x5eb560) and the 4x4 product (0x5f1c00), in the translated code's double steps and float stores. The
@@ -35,12 +35,6 @@ namespace
 const x86::reg32 VisibleTest = 0x5720b0;    // cFEngGameInterface::IsFEObjectVisible
 const x86::reg32 GroupType = 5;
 const unsigned MaxReports = 16;
-
-bool walkNative()
-{
-    static const bool s_on = pf::Config::getBool("hudwalk_native", true);
-    return s_on;
-}
 
 bool walkShadow()
 {
@@ -579,10 +573,8 @@ void sub_5f7000(win32::WinApplication* app, x86::CPU& cpu)
         sub_5f7000_guest(app, cpu);
     else if (hud::walkShadow())
         hud::runShadow<true>(app, cpu);
-    else if (hud::walkNative())
-        hud::runNative<true>(app, cpu);
     else
-        sub_5f7000_guest(app, cpu);
+        hud::runNative<true>(app, cpu);
 }
 
 // FEngine::RenderObject (0x5f2860).
@@ -592,10 +584,8 @@ void sub_5f2860(win32::WinApplication* app, x86::CPU& cpu)
         sub_5f2860_guest(app, cpu);
     else if (hud::walkShadow())
         hud::runShadow<false>(app, cpu);
-    else if (hud::walkNative())
-        hud::runNative<false>(app, cpu);
     else
-        sub_5f2860_guest(app, cpu);
+        hud::runNative<false>(app, cpu);
 }
 
 }

@@ -43,8 +43,6 @@ const x86::reg32 HeaderTable = 0x74;
 const x86::reg32 TableStride = 8;
 const x86::reg32 SolidModels = 0x88;
 
-int s_native = -1;
-
 // 0x558360 with offset 0 and stride 8: the first entry holding key in the table, or 0.
 x86::reg32 findEntry(x86::reg32 key, x86::reg32 base, x86::reg32 count)
 {
@@ -97,10 +95,8 @@ void append(x86::reg32 head, x86::reg32 node)
 
 void notifySolidLoader(win32::WinApplication* app, x86::CPU& cpu)
 {
-    if (s_native < 0)
-        s_native = pf::Config::getBool("solid_notify_native", true) ? 1 : 0;
     const x86::reg32 header = rc::ld32(cpu.esp + 4);
-    if (!s_native || !header || rc::ld32(DeferConnections))
+    if (!header || rc::ld32(DeferConnections))
     {
         sub_55dc20_guest(app, cpu);
         return;

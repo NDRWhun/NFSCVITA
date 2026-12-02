@@ -1,4 +1,4 @@
-// The deferred car render update's helpers: native leaf functions (vehleaf_native, shadow_vehleaf) and the timers of
+// The deferred car render update's helpers: native leaf functions (shadow_vehleaf compares them) and the timers of
 // its parts (serial_detail).
 //
 // The leaf ports follow the translated x87 code step by step: the same double-precision operations in the same order,
@@ -77,25 +77,12 @@ reg32 floatBits(float value)
     return bits;
 }
 
-bool s_nativeRead = false;
-bool s_native = false;
 shadow::Group s_shadow("shadow_vehleaf");
 
-bool leafNative()
-{
-    if (!s_nativeRead)
-    {
-        s_native = pf::Config::getBool("vehleaf_native", true);
-        s_nativeRead = true;
-    }
-    return s_native;
-}
-
-// The translated body runs: the switch is off, or a compare of this group runs the translated side (its nested calls
-// stay translated).
+// The translated body runs: a compare of this group runs the translated side (its nested calls stay translated).
 bool translated()
 {
-    return !leafNative() || s_shadow.running();
+    return s_shadow.running();
 }
 
 // ax after fnstsw: the status word of the last compare in the low half.
@@ -622,7 +609,7 @@ void attributePointerPort(win32::WinApplication*, x86::CPU& cpu)
     cpu.esp = e + 12;
 }
 
-// A leaf: compared with shadow_vehleaf, native with vehleaf_native, else translated. live: the registers compared,
+// A leaf: compared with shadow_vehleaf, else native (translated inside a compare's translated side). live: the registers compared,
 // those the translated body hands back (it leaves out the ones no caller reads; the port sets them as the x86 code
 // does).
 void leaf(const char* name, win32::WinApplication* app, x86::CPU& cpu, win32::MethodPtr guest, win32::MethodPtr port,

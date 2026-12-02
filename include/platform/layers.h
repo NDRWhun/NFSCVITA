@@ -59,11 +59,11 @@ enum Count
     CountFxSaved,           // states captured and restored
     CountFxSets,            // D3DX numeric parameter sets (matrices, vectors, floats)
     CountFxSetsSame,        // of them, setting the value the parameter already held
-    CountFxSetsSkipped,     // of them, not marked changed (effect_same_skip)
+    CountFxSetsSkipped,     // of them, not marked changed
     CountConstants,         // Device::setConstants calls
     CountConstantRegisters, // registers recorded by them
     CountShims,             // shims called by the display thread
-    CountD3dxDirect,        // D3DX maths called without the import path (d3dx_direct)
+    CountD3dxDirect,        // D3DX maths called without the import path (nfsc/d3dxdirect.cpp)
     CountPowCalls,          // _CIpow calls that reach the power function (pow_memo)
     CountPowHits,           // of them, answered from the memo
     CountCount

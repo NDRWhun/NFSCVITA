@@ -228,23 +228,8 @@ double pairValue(x86::reg32 table, float x)
     return ld(pairs + 4);
 }
 
-// A port group's switches: <name>_native (default on) and shadow_<name>.
-struct Switch
-{
-    const char* key;
-    int on = -1;
-
-    bool native()
-    {
-        if (on < 0)
-            on = pf::Config::getBool(key, true) ? 1 : 0;
-        return on != 0;
-    }
-};
-
-Switch s_wheel{ "wheel_native" };
+// The port groups' checks against the translated bodies.
 shadow::Group s_wheelShadow("shadow_wheel");
-Switch s_steering{ "steering_native" };
 shadow::Group s_steeringShadow("shadow_steering");
 
 // WWorldPos::Update (thiscall: position, point, ground plane out, keep cached face, collider, keep face) with its
@@ -367,11 +352,6 @@ void sub_817090(win32::WinApplication* app, x86::CPU& cpu)
                            &collider);
         return;
     }
-    if (!s_wheel.native())
-    {
-        sub_817090_guest(app, cpu);
-        return;
-    }
     worldPosUpdate(app, cpu, cpu.ecx, rc::ld32(entry + 4), rc::ld32(entry + 8), rc::ld32(entry + 0xc),
                    rc::ld32(entry + 0x10), rc::ld8(entry + 0x14), entry);
 }
@@ -403,11 +383,6 @@ void sub_6c73a0(win32::WinApplication* app, x86::CPU& cpu)
         };
         s_wheelShadow.call("Wheel::UpdatePosition 0x6c73a0", app, cpu, &sub_6c73a0_guest, &sub_6c73a0,
                            { { w, 0xb0 }, { entry, 0x28 } }, 0xfb, repeatable, &surface);
-        return;
-    }
-    if (!s_wheel.native())
-    {
-        sub_6c73a0_guest(app, cpu);
         return;
     }
     const x86::reg32 ebx = cpu.ebx, ebp = cpu.ebp, esi = cpu.esi, edi = cpu.edi;
@@ -602,11 +577,6 @@ void sub_431700(win32::WinApplication* app, x86::CPU& cpu)
         };
         s_steeringShadow.call("AIVehiclePid::OnSteering 0x431700", app, cpu, &sub_431700_guest, &sub_431700, regions,
                               0xf9, repeatable, &argument);
-        return;
-    }
-    if (!s_steering.native())
-    {
-        sub_431700_guest(app, cpu);
         return;
     }
     const x86::reg32 ebx = cpu.ebx, ebp = cpu.ebp, esi = cpu.esi, edi = cpu.edi;

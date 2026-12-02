@@ -37,7 +37,7 @@ enum User
     UseTimer,           // timer service (role Timer)
     UseHelper,          // guest helper threads (role Helper)
     UseIo,              // guest file threads and the world texture builder (role Io)
-    UseMixwork,         // the audio mixer's block service worker (mixer_split)
+    UseMixwork,         // the audio mixer's block service worker (nfsc/mixsplit.cpp)
     UseAudioUpdate,     // the race frames' audio update thread (audio_parallel)
     UseGxm,             // GXM command list helper
     UseMovie,           // movie decode threads

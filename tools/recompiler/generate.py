@@ -257,7 +257,7 @@ NATIVE_OVERRIDES = [
     0x725b40,   # deferred Direct3D object releases (at the display overlap's barrier while a call runs)
     0x726090,   # deferred Direct3D object releases of the frame end
     0x5bb510,   # FEManager::Update (display_overlap=4 starts the display call after MainLoop's call)
-    0x5f9e40,   # FEngine::Render (waits for MainLoop's FEManager::Update with display_frontend)
+    0x5f9e40,   # FEngine::Render (waits for MainLoop's FEManager::Update with display_frontend; fe_render_lock)
     0x521fe0,   # EAXSound::Update (src/nfsc/audioupdate.cpp: on the audio thread with audio_parallel)
     0x521860,   # EAXAemsManager::Update (on the game thread when the audio thread reaches it)
     0x8cf74b,   # Csis::System::Lock, the audio System lock (counted for perf_log)

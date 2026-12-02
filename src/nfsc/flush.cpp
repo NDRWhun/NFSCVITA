@@ -3,11 +3,9 @@
 // 0x71deb0) and the draw (0x71ecb0) as native code calling the effect and the device directly, with the light
 // material setter (0x71e030), the bone (0x714cc0) and PCA (0x71e540, 0x70d650) setters, stencil-masked draws and
 // the effect switches (0x723600, the classes' Start methods except the road reflection and water ones,
-// EndPass/End); native_flush=0, native_material=0, native_parts=0 and native_switch=0 turn them off. The vertex
-// buffer setter, other texture animations and those two Start methods still run translated code. With
-// native_uniforms or draw_record the effect runs that allow it draw through the native renderer's pass tables
-// (d3d9_native.h), as finished or compact draws. In
-// the render check build (NFSC_RENDER_CHECK) the translated code draws, each native step is compared with its calls
+// EndPass/End). The vertex buffer setter, other texture animations and those two Start methods still run translated
+// code. The effect runs that allow it draw through the native renderer's pass tables (d3d9_native.h) as compact
+// draws, the direct parameters' constants written by their setters. In the render check build (NFSC_RENDER_CHECK) the translated code draws, each native step is compared with its calls
 // and the native renderer shadows the runs, its draws compared on the render thread.
 
 #include "display.h"
@@ -90,42 +88,6 @@ enum : x86::reg32
     LightMaterialMethod = 0x71e030
 };
 
-int s_enabled = -1;
-
-bool enabled()
-{
-    if (s_enabled < 0)
-        s_enabled = pf::Config::getBool("native_flush", true) ? 1 : 0;
-    return s_enabled != 0;
-}
-
-// The light material setter natively too, unless native_material=0 (always compared in the check build).
-bool materialEnabled()
-{
-#if NFSC_RENDER_CHECK
-    return true;
-#else
-    static int s_material = -1;
-    if (s_material < 0)
-        s_material = pf::Config::getBool("native_material", true) ? 1 : 0;
-    return s_material != 0;
-#endif
-}
-
-// Bones, PCA weights and stencil-masked draws natively too, unless native_parts=0 (always compared in the check
-// build).
-bool partsEnabled()
-{
-#if NFSC_RENDER_CHECK
-    return true;
-#else
-    static int s_parts = -1;
-    if (s_parts < 0)
-        s_parts = pf::Config::getBool("native_parts", true) ? 1 : 0;
-    return s_parts != 0;
-#endif
-}
-
 void add32(x86::reg32 address, x86::reg32 value)
 {
     rc::st32(address, rc::ld32(address) + value);
@@ -138,17 +100,11 @@ const float* floats(x86::reg32 address)
 
 // ---- Math as the guest computes it --------------------------------------------------------------------------------
 
-// Matrix products on the vector unit, unless flush_vector=0; set per flush, false while the rounding mode is not
-// round to nearest.
+// Matrix products on the vector unit; set per flush, false while the rounding mode is not round to nearest.
 bool s_vector = false;
 
 bool vectorEnabled()
 {
-    static int s_setting = -1;
-    if (s_setting < 0)
-        s_setting = pf::Config::getBool("flush_vector", true) ? 1 : 0;
-    if (!s_setting)
-        return false;
     uint32_t fpscr;
     __asm__ volatile("vmrs %0, fpscr" : "=r"(fpscr));
     return (fpscr & 0x00c00000u) == 0;
@@ -487,16 +443,7 @@ struct EffectFields
     bool        headlightOn;                        // the headlight handle set and [[e + 0x1754] + 0x14] == 1
 };
 
-// The headlight switch of the effect's settings is read with the fields, unless flush_headlight=0 (then at every
-// transform).
-bool headlightWithFields()
-{
-    static int s_headlight = -1;
-    if (s_headlight < 0)
-        s_headlight = pf::Config::getBool("flush_headlight", true) ? 1 : 0;
-    return s_headlight != 0;
-}
-
+// The headlight switch of the effect's settings is read with the fields.
 bool headlightSet(x86::reg32 e, x86::reg32 headlight)
 {
     return headlight && rc::ld32(rc::ld32(e + 0x1754) + 0x14) == 1;
@@ -516,26 +463,8 @@ void readFields(EffectFields& f, x86::reg32 e)
     f.eye = rc::ld32(e + 0xd40);
     f.light = rc::ld32(e + 0xd68);
     f.headlight = rc::ld32(e + 0xc78);
-    f.headlightOn = headlightWithFields() && headlightSet(e, f.headlight);
+    f.headlightOn = headlightSet(e, f.headlight);
     f.ambient = rc::ld32(e + 0x778);
-}
-
-// The fields are read once per effect run, unless flush_fields=0 (then once per record).
-bool fieldsPerRun()
-{
-    static int s_fields = -1;
-    if (s_fields < 0)
-        s_fields = pf::Config::getBool("flush_fields", true) ? 1 : 0;
-    return s_fields != 0;
-}
-
-// The guest data of the records ahead is requested while the current one draws, unless flush_prefetch=0.
-bool prefetchAhead()
-{
-    static int s_prefetch = -1;
-    if (s_prefetch < 0)
-        s_prefetch = pf::Config::getBool("flush_prefetch", true) ? 1 : 0;
-    return s_prefetch != 0;
 }
 
 void prefetch(x86::reg32 address)
@@ -588,7 +517,6 @@ void prefetchRecords(x86::reg32 keys, x86::reg32 i, x86::reg32 count)
 template< typename S >
 void setTransform(S& s, const EffectFields& f, x86::reg32 matrix, x86::reg32 view, bool flagged, uint8_t skip = 0)
 {
-    const x86::reg32 e = f.e;
     const x86::reg32 current = s.load(CurrentEffect);
     const x86::reg32 frame = s.load(view);
     if (matrix == s.load(LastMatrix) && current == s.load(LastEffect) && frame == s.load(LastFrame))
@@ -684,7 +612,7 @@ void setTransform(S& s, const EffectFields& f, x86::reg32 matrix, x86::reg32 vie
         }
     }
     const x86::reg32 headlight = f.headlight;
-    if (!(skip & pf::render::RoleHeadlight) && (headlightWithFields() ? f.headlightOn : headlightSet(e, headlight)))
+    if (!(skip & pf::render::RoleHeadlight) && f.headlightOn)
     {
         static const float bias[16] = { 0.5f, 0, 0, 0, 0, 0.5f, 0, 0, 0, 0, 0.5f, 0, 0.5f, 0.5f, 0.5f, 1 };
         float wvp[16], out[16];
@@ -876,11 +804,6 @@ void draw(S& s, x86::reg32 e, x86::reg32 vertices, x86::reg32 start, x86::reg32 
     const x86::reg32 w = rc::ld32(record);
     if (w & 0x200000)
     {
-        if (!partsEnabled())
-        {
-            s.guest(sub_71ecb0, e, {vertices, start, count, record});
-            return;
-        }
         const x86::reg32 effect = rc::ld32(e + 0x44);
         if (rc::ld32(0xa65370) == 3)
         {
@@ -990,19 +913,6 @@ void setPca(S& s, x86::reg32 e, x86::reg32 pca)
 }
 
 // ---- Effect switches ---------------------------------------------------------------------------------------------
-
-// Effect switches natively too, unless native_switch=0 (always compared in the check build).
-bool switchEnabled()
-{
-#if NFSC_RENDER_CHECK
-    return true;
-#else
-    static int s_switch = -1;
-    if (s_switch < 0)
-        s_switch = pf::Config::getBool("native_switch", true) ? 1 : 0;
-    return s_switch != 0;
-#endif
-}
 
 // Handle of parameter slot k of the effect object e.
 x86::reg32 slotHandle(x86::reg32 e, x86::reg32 k)
@@ -1151,33 +1061,6 @@ void finishEffect(S& s, x86::reg32 e)
 
 // ---- Native runs -------------------------------------------------------------------------------------------------
 
-#if !NFSC_RENDER_CHECK
-// Effect runs drawn by the native renderer (finished draws, no effect or device layer): native_uniforms=1 the world
-// effects, 2 every effect with a pass table, 0 (default) none. The render check build compares every run that could.
-int uniformsMode()
-{
-    static int s_mode = -1;
-    if (s_mode < 0)
-        s_mode = pf::Config::getInt("native_uniforms", 0);
-    return s_mode;
-}
-
-bool uniformsFor(const nr::Pass* table)
-{
-    return uniformsMode() >= 2 || (uniformsMode() == 1 && table->world);
-}
-
-// Effect runs recorded as compact draws the render thread builds (draw_record=1, before native_uniforms; 2 with the
-// direct parameters' constants written by their setters), 0 (default) none.
-int drawRecord()
-{
-    static int s_record = -1;
-    if (s_record < 0)
-        s_record = pf::Config::getInt("draw_record", 2);
-    return s_record;
-}
-#endif
-
 // A Start method startMethod performs natively.
 bool startNative(x86::reg32 method)
 {
@@ -1200,13 +1083,11 @@ bool startNative(x86::reg32 method)
 // calling only effect setters and the device state the run mirrors; null otherwise.
 nr::Pass* nativeTable(win32::WinApplication* app, x86::CPU& cpu, x86::reg32 e, uint8_t low, x86::reg32 from)
 {
-    if (!switchEnabled())
-        return nullptr;
     const x86::reg32 vtable = rc::ld32(e);
     if (!startNative(rc::ld32(vtable + 0x10)) || rc::ld8(rc::ld32(vtable + 0x14)) != 0xc3
         || rc::ld32(vtable + 8) != SetTransformMethod)
         return nullptr;
-    const bool material = materialEnabled() && rc::ld32(vtable + 4) == LightMaterialMethod;
+    const bool material = rc::ld32(vtable + 4) == LightMaterialMethod;
     const x86::reg32 keys = rc::ld32(SortKeys);
     for (x86::reg32 i = from; x86::sreg32(i) < x86::sreg32(rc::ld32(RecordCount)); ++i)
     {
@@ -1214,8 +1095,6 @@ nr::Pass* nativeTable(win32::WinApplication* app, x86::CPU& cpu, x86::reg32 e, u
         if (rc::ld32(record + 0x2c) != e || rc::ld8(record + 0x64) != low)
             break;
         if (rc::ld32(record + 0x20) != 0 || (rc::ld32(record + 0x34) && !material))
-            return nullptr;
-        if (!partsEnabled() && ((rc::ld32(record) & 0x200000) || rc::ld32(record + 0x3c) || rc::ld32(record + 0x60)))
             return nullptr;
         if (rc::ld32(e + 0x430))
         {
@@ -1235,11 +1114,10 @@ nr::Pass* nativeTable(win32::WinApplication* app, x86::CPU& cpu, x86::reg32 e, u
 nr::Run s_shadow(nr::Run::Shadow);
 nr::Run* s_feed = nullptr;     // the shadow run the steps' calls go to
 #else
-nr::Run s_run(nr::Run::Emit);
 nr::Run s_compact(nr::Run::Compact);
 #endif
 
-// ---- GPU transform (gpu_transform=1) -----------------------------------------------------------------------------
+// ---- GPU transform -----------------------------------------------------------------------------------------------
 
 namespace render = pf::render;
 
@@ -1324,7 +1202,8 @@ struct GpuRun
 GpuRun s_gpu;
 x86::reg32 s_gpuView = 0;       // the view whose blocks the flush sent
 
-// gpu_transform of the frame being recorded (0 in the render check build).
+// The GPU transform of the frame being recorded (off in the render check build and in the first and third frame of
+// a capture in turns).
 bool gpuEnabled(const Exec& exec)
 {
 #if NFSC_RENDER_CHECK
@@ -1380,7 +1259,7 @@ void endGpu(Exec& exec)
 }
 
 #if NFSC_RENDER_CHECK
-// Render check build with gpu_transform=1: per record of a run that would leave roles to the GPU, the products the
+// Render check build: per record of a run that would leave roles to the GPU, the products the
 // GPU transform program forms (modelled in its order from the world matrix and the view block the flush would send)
 // against SetTransform's; reported apart from the bit checks, largest error relative to the largest element.
 struct GpuModel
@@ -1389,12 +1268,6 @@ struct GpuModel
     double worst[5] = {};       // clip matrix, eye, view direction, rotation, headlight
 };
 GpuModel s_gpuModel;
-
-bool gpuModelEnabled()
-{
-    static const bool s_on = pf::Config::getInt("gpu_transform", 1) > 0;
-    return s_on;
-}
 
 double relativeError(const float* model, const float* cpu, uint32_t count)
 {
@@ -1762,19 +1635,11 @@ void endEffect(win32::WinApplication* app, x86::CPU& cpu, x86::reg32 e)
     rc::st32(CurrentEffect, 0);
 }
 
-// Ends the effect run of e natively with native_switch=1, else as the guest calls it.
+// Ends the effect run of e natively.
 void closeEffect(Exec& exec, x86::reg32 record, x86::reg32 e)
 {
-    if (switchEnabled())
-    {
-        stepCall(exec, "effect end", record, [&](auto& s) { finishEffect(s, e); },
-                 [&] { endEffect(exec.app, exec.cpu, e); });
-    }
-    else
-    {
-        const layers::Scope scope(layers::LayerFlushGuest, exec.tag);
-        endEffect(exec.app, exec.cpu, e);
-    }
+    stepCall(exec, "effect end", record, [&](auto& s) { finishEffect(s, e); },
+             [&] { endEffect(exec.app, exec.cpu, e); });
 }
 
 // Ends the effect run of e, and its native run or shadow.
@@ -1837,7 +1702,7 @@ void flush(win32::WinApplication* app, x86::CPU& cpu)
                     static_cast<unsigned long long>(s_check.abandoned),
                     static_cast<unsigned long long>(s_shadow.syncs()),
                     static_cast<unsigned long long>(s_shadow.syncsDiffer()));
-    if (gpuModelEnabled() && s_check.flushes % 2000 == 0)
+    if (s_check.flushes % 2000 == 0)
         pf::logInfo("render check: gpu transform model: %llu records, %llu over 1e-4; largest relative error: clip "
                     "%.2e, eye %.2e, view direction %.2e, rotation %.2e, headlight %.2e",
                     static_cast<unsigned long long>(s_gpuModel.records),
@@ -1863,8 +1728,8 @@ void flush(win32::WinApplication* app, x86::CPU& cpu)
     {
         const x86::reg32 index = rc::ld32(keys + 8 * i);
         const x86::reg32 record = Records + index * 0x68;
-        if (prefetchAhead())
-            prefetchRecords(keys, i, rc::ld32(RecordCount));
+        // The guest data of the records ahead is requested while the current one draws.
+        prefetchRecords(keys, i, rc::ld32(RecordCount));
         const x86::reg32 recordEffect = rc::ld32(record + 0x2c);
         const uint8_t low = rc::ld8(record + 0x64);
         if (current != recordEffect || lowLod != low)
@@ -1882,26 +1747,19 @@ void flush(win32::WinApplication* app, x86::CPU& cpu)
                 s_shadow.begin(exec.device, table, (mix >> 31) != 0, (mix >> 30 & 1) != 0);
             }
 #else
-            nr::Pass* table = uniformsMode() || drawRecord() ? nativeTable(app, cpu, recordEffect, low, i) : nullptr;
-            if (table && drawRecord())
+            // Effect runs whose every step is native are recorded as compact draws the render thread builds, the
+            // direct parameters' constants written by their setters.
+            nr::Pass* table = nativeTable(app, cpu, recordEffect, low, i);
+            if (table)
             {
                 const layers::Scope scope(layers::LayerRunBegin, exec.tag);
-                s_compact.begin(exec.device, table, drawRecord() >= 2);
+                s_compact.begin(exec.device, table, true);
                 exec.run = &s_compact;
             }
-            else if (table && uniformsFor(table))
-            {
-                const layers::Scope scope(layers::LayerRunBegin, exec.tag);
-                s_run.begin(exec.device, table);
-                exec.run = &s_run;
-            }
 #endif
-            if (switchEnabled())
-                step(exec, "effect start", record,
-                     [&](auto& s) { startEffect(s, app, cpu, recordEffect, low); }, sub_723600, recordEffect,
-                     {0, 0, low});
-            else
-                exec.guest(sub_723600, recordEffect, {0, 0, low});
+            step(exec, "effect start", record,
+                 [&](auto& s) { startEffect(s, app, cpu, recordEffect, low); }, sub_723600, recordEffect,
+                 {0, 0, low});
 #if NFSC_RENDER_CHECK
             if (table)
             {
@@ -1917,7 +1775,8 @@ void flush(win32::WinApplication* app, x86::CPU& cpu)
             runStarted = true;
         }
         const x86::reg32 e = rc::ld32(CurrentEffect);
-        if (fields.e != e || !fieldsPerRun())
+        // The effect object's fields, once per effect run.
+        if (fields.e != e)
             readFields(fields, e);
         if (runStarted)
         {
@@ -1936,7 +1795,7 @@ void flush(win32::WinApplication* app, x86::CPU& cpu)
         else
             virtualCall(exec, e, 8, 0, nullptr, {matrix, view, x86::reg32(flagged)});
 #if NFSC_RENDER_CHECK
-        if (gpuModelEnabled() && fields.transformMethod == SetTransformMethod)
+        if (fields.transformMethod == SetTransformMethod)
             checkGpuModel(runTable, fields, matrix, view, flagged);
 #endif
         add32(CountTransforms, 1);
@@ -1956,7 +1815,7 @@ void flush(win32::WinApplication* app, x86::CPU& cpu)
             const x86::reg32 flags = rc::ld32(record + 0x28);
             if (me != fields.e)
                 readFields(fields, me);
-            if (materialEnabled() && fields.materialMethod == LightMaterialMethod)
+            if (fields.materialMethod == LightMaterialMethod)
                 step(exec, "light material", record, [&](auto& s) { setLightMaterial(s, fields, material); },
                      sub_71e030, me, {material, flags});
             else
@@ -1965,10 +1824,7 @@ void flush(win32::WinApplication* app, x86::CPU& cpu)
         if (const x86::reg32 pca = rc::ld32(record + 0x60))
         {
             const x86::reg32 pe = rc::ld32(CurrentEffect);
-            if (partsEnabled())
-                step(exec, "pca", record, [&](auto& s) { setPca(s, pe, pca); }, sub_71e540, pe, {pca});
-            else
-                exec.guest(sub_71e540, pe, {pca});
+            step(exec, "pca", record, [&](auto& s) { setPca(s, pe, pca); }, sub_71e540, pe, {pca});
         }
         const x86::reg32 mesh = rc::ld32(record + 0x1c);
         if (kind == 0)
@@ -1979,11 +1835,8 @@ void flush(win32::WinApplication* app, x86::CPU& cpu)
                  te, {record, flags});
             if (const x86::reg32 blend = rc::ld32(record + 0x3c))
             {
-                if (partsEnabled())
-                    step(exec, "bones", record, [&](auto& s) { setBones(s, blend, mesh); }, sub_714cc0, 0,
-                         {blend, mesh});
-                else
-                    exec.guest(sub_714cc0, 0, {blend, mesh});
+                step(exec, "bones", record, [&](auto& s) { setBones(s, blend, mesh); }, sub_714cc0, 0,
+                     {blend, mesh});
             }
             if (!rc::ld32(mesh + 0x74) && rc::ld32(mesh + 0x40))
             {
@@ -2062,11 +1915,6 @@ namespace native
 // eDataRender::FlushList: draws the records of the draw list in sort-key order and empties it.
 void sub_727230(win32::WinApplication* app, x86::CPU& cpu)
 {
-    if (!enabled())
-    {
-        sub_727230_guest(app, cpu);
-        return;
-    }
     flush(app, cpu);
     cpu.esp += 4;
 }

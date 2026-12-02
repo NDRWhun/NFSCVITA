@@ -306,14 +306,6 @@ const uint8_t* commentBlock(const uint8_t* code, uint32_t bytes, uint32_t tag, u
 
 const uint32_t TagCtab = 0x42415443, TagFxlc = 0x434c5846;   // "CTAB", "FXLC"
 
-// fused_matrices (default 1): the matrix setters also write the registers of the current pass's transposed
-// constants, which the uploads then take as they are.
-bool fusedMatrices()
-{
-    static const bool s_fused = pf::Config::getBool("fused_matrices", true);
-    return s_fused;
-}
-
 // A state's value: a literal, a parameter (TEXTURE = <param>), an expression of one parameter, or a shader.
 enum StateKind : uint8_t
 {
@@ -392,14 +384,7 @@ enum : x86::reg32
     HandleLimit = 0x1000
 };
 
-// effect_versions (default 1): the versions of the parameter blocks are words of one shared array in creation order;
-// 0: each in its block.
-bool versionsShared()
-{
-    static const bool s_shared = pf::Config::getBool("effect_versions", true);
-    return s_shared;
-}
-
+// The versions of the shared parameter blocks are words of one shared array in creation order.
 // Version words of the shared array: chunks that stay in place, freed words reused.
 class VersionWords
 {
@@ -448,9 +433,9 @@ VersionWords& versionWords()
 // Values of a top-level parameter; texture slots hold guest COM pointers with a reference.
 struct Block
 {
-    // shared: the version is a word of the shared array (with effect_versions=1).
+    // shared: the version is a word of the shared array.
     explicit Block(bool shared = false)
-        :   inArray(shared && versionsShared()), version(inArray ? *versionWords().take() : own)
+        :   inArray(shared), version(inArray ? *versionWords().take() : own)
     {
     }
     Block(const Block&) = delete;
@@ -778,7 +763,7 @@ private:
     // Marks a parameter's value as changed (for CommitChanges).
     void touch(int p) { m_params[size_t(p)].block->version = ++s_changes; }
     // After a numeric set of p (same: every value written equals the one it replaced): true when p is left unmarked
-    // (effect_same_skip, and no state reads its block).
+    // (same, and no state reads its block).
     bool keepVersion(int p, bool same) const;
 
     // States and shaders.
@@ -820,7 +805,6 @@ private:
     int                         m_technique = 0;
     bool                        m_begun = false;
     int                         m_pass = -1;        // the pass begun, -1 outside BeginPass/EndPass
-    bool                        m_fused = fusedMatrices();  // matrix setters write the pass's transposed registers
     uint32_t                    m_applied = 0;      // change counter when the pass's states were last applied
     std::vector<Saved>          m_saved;
     std::vector<Saved>          m_savedTemplate;    // the states m_saved holds, without values
@@ -2032,17 +2016,11 @@ bool Effect::techniqueValid(int t) const
 
 // ---- Values --------------------------------------------------------------------------------------------------------
 
-// effect_same_skip (default 0): a numeric set that leaves the parameter's bytes as they were does not mark it changed,
-// unless a pass state reads its block. CommitChanges then uploads nothing for it, which equals uploading it: its
-// registers are uploaded again anyway when another write replaced them (the stamps), and else hold these bytes.
+// A numeric set that leaves the parameter's bytes as they were does not mark it changed, unless a pass state reads its
+// block. CommitChanges then uploads nothing for it, which equals uploading it: its registers are uploaded again anyway
+// when another write replaced them (the stamps), and else hold these bytes.
 namespace
 {
-
-bool sameSkip()
-{
-    static const bool s_skip = pf::Config::getBool("effect_same_skip", true);
-    return s_skip;
-}
 
 // Writes a slot from a float; returns whether its bytes stayed the same.
 bool storeFloat(uint8_t* at, uint8_t type, float value)
@@ -2062,7 +2040,7 @@ bool Effect::keepVersion(int p, bool same) const
     if (!same)
         return false;
     pf::layers::count(pf::layers::CountFxSetsSame);
-    if (!sameSkip() || m_params[size_t(p)].block->stateBound)
+    if (m_params[size_t(p)].block->stateBound)
         return false;
     pf::layers::count(pf::layers::CountFxSetsSkipped);
     return true;
@@ -2076,7 +2054,7 @@ HRESULT Effect::setFloats(int p, const float* values, uint32_t count)
     const uint32_t n = std::min(count, slots(p));
     uint8_t* const storage = q.block->bytes.data() + q.offset;
     const uint8_t* const types = q.block->slotTypes.data() + (q.offset >> 2);
-    bool same = sameSkip() || pf::layers::on();
+    bool same = true;
     for (uint32_t i = 0; i < n; ++i)
         same = storeFloat(storage + 4 * i, types[i], values[i]) && same;
     if (!keepVersion(p, same))
@@ -2119,9 +2097,8 @@ HRESULT Effect::setMatrices(x86::reg32 handle, const float* matrices, UINT count
     const int* targets = info.elements ? info.members.data() : &p;
     const size_t targetCount = info.elements ? info.members.size() : 1;
     bool rows4x4 = true;
-    // Whether the bytes stayed the same, found only for effect_same_skip or fx_profile.
-    const bool check = sameSkip() || pf::layers::on();
-    bool same = check;
+    // Whether the bytes stayed the same.
+    bool same = true;
     for (UINT k = 0; k < count && k < targetCount; ++k)
     {
         const Param& q = m_params[size_t(targets[k])];
@@ -2138,16 +2115,12 @@ HRESULT Effect::setMatrices(x86::reg32 handle, const float* matrices, UINT count
                 same = same && sameWords(values, m, 16);
                 memcpy(values, m, 64);
             }
-            else if (check)
+            else
             {
                 float t[16];
                 transposeWords(t, m);
                 same = same && sameWords(values, t, 16);
                 memcpy(values, t, 64);
-            }
-            else
-            {
-                transposeWords(values, m);
             }
             rows4x4 = rows4x4 && !byColumns;
             continue;
@@ -2165,7 +2138,9 @@ HRESULT Effect::setMatrices(x86::reg32 handle, const float* matrices, UINT count
         return D3D_OK;
     const uint32_t before = m_params[size_t(p)].block->version;
     touch(p);
-    if (rows4x4 && m_pass >= 0 && m_fused)
+    // The matrix setters also write the registers of the current pass's transposed constants, which the uploads then
+    // take as they are.
+    if (rows4x4 && m_pass >= 0)
         fuseMatrices(p, matrices, uint32_t(std::min<size_t>(count, targetCount)), transpose, before);
     return D3D_OK;
 }
@@ -2632,7 +2607,7 @@ HRESULT Effect::storeVectors(x86::reg32 handle, const float* vectors, UINT count
     const uint32_t n = slots(p);
     uint8_t* const values = q.block->bytes.data() + q.offset;
     const uint8_t* const types = q.block->slotTypes.data() + (q.offset >> 2);
-    bool same = sameSkip() || pf::layers::on();
+    bool same = true;
     if (q.floats && columns == 4)
     {
         const size_t words = std::min<size_t>(size_t(count) * 4, n);

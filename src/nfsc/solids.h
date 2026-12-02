@@ -7,8 +7,8 @@
 
 namespace nfsc { namespace solids {
 
-// NotifySolidLoader (0x55dc20, cdecl: the solid list header): with solid_notify_native=1 natively, else the
-// translated body.
+// NotifySolidLoader (0x55dc20, cdecl: the solid list header) natively; the translated body while the game defers
+// connections or without a header.
 void notifySolidLoader(win32::WinApplication* app, x86::CPU& cpu);
 
 }}

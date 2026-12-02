@@ -1,6 +1,6 @@
 // Native replacement of the collision triangle gather WCollisionMgr::GetTriList (0x813290): the same double-precision
 // steps and float stores as the translated x87 code, its leaf callees inlined, the list append inlined on its fast
-// path. collision_native=0 runs the translated body instead.
+// path.
 
 #include "collision.h"
 #include "shadow.h"
@@ -22,15 +22,6 @@ void sub_812360(win32::WinApplication* app, x86::CPU& cpu);
 
 namespace
 {
-
-int s_native = -1;
-
-bool useNative()
-{
-    if (s_native < 0)
-        s_native = pf::Config::getBool("collision_native", true) ? 1 : 0;
-    return s_native != 0;
-}
 
 // shadow_collision=1: each call runs the translated body, then the native one gathering its triangles into host
 // memory, and compares them with the triangles the translated body appended.
@@ -346,11 +337,6 @@ void sub_813290(win32::WinApplication* app, x86::CPU& cpu)
     if (s_shadow.active())
     {
         shadowCompare(app, cpu);
-        return;
-    }
-    if (!useNative())
-    {
-        sub_813290_guest(app, cpu);
         return;
     }
     gather(app, cpu, nullptr);

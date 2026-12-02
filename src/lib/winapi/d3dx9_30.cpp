@@ -33,16 +33,9 @@ const HRESULT D3DERR_INVALIDCALL = 0x8876086C;
 const HRESULT D3DERR_NOTAVAILABLE = 0x8876086A;
 const HRESULT D3DXERR_INVALIDDATA = 0x88760B59;
 
-// d3dx_guest_scratch=1: the texture loaders' pixel buffers (a 1024x1024 level is 4 MB, several at once) come from
-// the guest heap, which has tens of MB free, instead of the 32 MB host heap, where a 4 MB block needs that much
-// contiguous room. Falls back to the host heap when the guest heap has no room. The buffers hold the same bytes
-// either way.
-bool guestScratch()
-{
-    static const bool on = pf::Config::getBool("d3dx_guest_scratch", true);
-    return on;
-}
-
+// The texture loaders' pixel buffers (a 1024x1024 level is 4 MB, several at once) come from the guest heap, which has
+// tens of MB free, instead of the 32 MB host heap, where a 4 MB block needs that much contiguous room. Falls back to
+// the host heap when the guest heap has no room. The buffers hold the same bytes either way.
 template<typename T>
 struct ScratchAllocator
 {
@@ -53,7 +46,7 @@ struct ScratchAllocator
     T* allocate(size_t count)
     {
         const size_t bytes = count * sizeof(T);
-        if (guestScratch() && bytes && bytes <= 0x7fffffffu)
+        if (bytes && bytes <= 0x7fffffffu)
         {
             if (const x86::reg32 block = heap::allocate(x86::reg32(bytes), false))
                 return reinterpret_cast<T*>(g_guestBase + block);
@@ -1286,12 +1279,9 @@ bool blockAligned(const RECT& r, const d3d9::D3DSURFACE_DESC& desc)
            (!(r.bottom & 3) || uint32_t(r.bottom) == desc.Height);
 }
 
-// Matrix products on the vector unit (matrix_vector=1) while the rounding mode is to nearest.
+// Matrix products on the vector unit while the rounding mode is to nearest.
 bool vectorProducts()
 {
-    static const bool s_setting = pf::Config::getBool("matrix_vector", true);
-    if (!s_setting)
-        return false;
     uint32_t fpscr;
     __asm__ volatile("vmrs %0, fpscr" : "=r"(fpscr));
     return (fpscr & 0x00c00000u) == 0;

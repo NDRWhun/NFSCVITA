@@ -883,6 +883,75 @@ void logThreads(WinApplication* app, const ThreadControl* owner)
     }
 }
 
+void faultReport(int hostId, uint32_t faultAddress, pf::watchdog::Text& out)
+{
+    static const char* const s_watchNames[] = { "idle", "guest code with the execution lock", "waits for the lock",
+                                                "released the lock", "suspended", "ended",
+                                                "guest code without the execution lock" };
+    const uint32_t guestFault = faultAddress - uint32_t(reinterpret_cast<uintptr_t>(g_guestBase));
+    if (guestFault < MemMap::endAddress())
+        out.append("\n[fatal] fault: the fault address is guest 0x%08x (guest memory ends at 0x%08x)", guestFault,
+                   MemMap::endAddress());
+    const int count = std::min(s_threadIdCount, s_maxThreadIds);
+    const ThreadIdEntry* entry = nullptr;
+    for (int i = 0; i < count && !entry; ++i)
+    {
+        if (s_threadIds[i].hostId == hostId)
+            entry = &s_threadIds[i];
+    }
+    if (!entry || !entry->control)
+    {
+        out.append("\n[fatal] fault: guest: this host thread runs no guest thread");
+        return;
+    }
+    const ThreadControl* control = entry->control;
+    char name[sizeof(control->name)];
+    memcpy(name, control->name, sizeof(name));
+    name[sizeof(name) - 1] = 0;
+    const int watch = control->watch.load(std::memory_order_relaxed);
+    out.append("\n[fatal] fault: guest thread 0x%x '%s' entry 0x%08x: %s; last lock release from 0x%08x (host %p)",
+               entry->guestId, name, control->entry,
+               watch >= 0 && watch < int(sizeof(s_watchNames) / sizeof(s_watchNames[0])) ? s_watchNames[watch] : "?",
+               control->caller.load(std::memory_order_relaxed), control->hostCaller.load(std::memory_order_relaxed));
+    const volatile x86::CPU* cpu = control->cpu.load(std::memory_order_relaxed);
+    if (!cpu)
+        return;
+    // The translated code keeps no guest eip: the host pc's function (ELF symbol nfsc::sub_<guest address>) names the
+    // guest code. The registers are those last stored in the CPU state (at calls).
+    const x86::reg32 esp = cpu->esp;
+    out.append("\n[fatal] fault: guest registers as last stored: eax %08x ecx %08x edx %08x ebx %08x esp %08x ebp %08x "
+               "esi %08x edi %08x fs %08x eflags %08x", cpu->eax, cpu->ecx, cpu->edx, cpu->ebx, esp, cpu->ebp,
+               cpu->esi, cpu->edi, cpu->efs, cpu->flags.eflags);
+    const x86::reg32 block = cpu->efs;
+    if (MemMap::isGuestRange(block, teb::Size))
+    {
+        x86::reg32 lastShim;
+        memcpy(&lastShim, g_guestBase + block + teb::LastShimCall, sizeof(lastShim));
+        out.append("; last shim call from 0x%08x", lastShim);
+    }
+    // Game code addresses above esp: return addresses, most recent first (stale ones included).
+    const nfsc::layout::ImageSection& text = nfsc::layout::sections[0];
+    const x86::reg32 Words = 1024;
+    const int MaxCodes = 24;
+    out.append("\n[fatal] fault: guest stack code:");
+    if (!MemMap::isGuestRange(esp, Words * 4))
+    {
+        out.append(" esp outside guest memory");
+        return;
+    }
+    int found = 0;
+    for (x86::reg32 i = 0; i < Words && found < MaxCodes; ++i)
+    {
+        x86::reg32 value;
+        memcpy(&value, g_guestBase + esp + 4 * i, sizeof(value));
+        if (value - text.address < text.virtualSize)
+        {
+            out.append(" +%x:0x%06x", unsigned(4 * i), value);
+            ++found;
+        }
+    }
+}
+
 void park(ThreadControl* control, const x86::CPU& cpu)
 {
     control->watch.store(WatchParked, std::memory_order_relaxed);

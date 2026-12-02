@@ -1,7 +1,7 @@
 // VP6 movie frame decode (guest 0x87f970): the native decoder of vp6.cpp, its frame body run outside the execution
-// lock on a decode thread (vp6_core) with reconstruction threads on the other cores, or the translated guest decoder
-// (vp6_native=0). shadow_vp6=1 runs both on the same state and compares what they write.
-// The colour conversion 0x57dff0 hands whole frames to the movie texture as planes (vp6_gpu=0: native YUV to RGB).
+// lock on a decode thread (vp6_core) with reconstruction threads on the other cores. shadow_vp6=1 runs it and the
+// translated guest decoder on the same state and compares what they write.
+// The colour conversion 0x57dff0 hands whole frames to the movie texture as planes (shadow_vp6: native YUV to RGB).
 
 #include "vp6.h"
 
@@ -36,10 +36,7 @@ namespace
 constexpr x86::reg32 ResizeBuffers = 0x881996;   // frees and allocates the frame buffers for a new size
 
 bool s_loaded = false;
-bool s_native = true;
 bool s_shadow = false;
-bool s_worker = true;
-bool s_gpu = true;
 // Core of the decode thread, -1 to decode the frame body on the game's own decode thread.
 int s_core = 1;
 
@@ -292,10 +289,7 @@ int s_convertDiffer = 0;
 void loadSettings()
 {
     s_loaded = true;
-    s_native = pf::Config::getBool("vp6_native", true);
     s_shadow = pf::Config::getBool("shadow_vp6", false);
-    s_worker = pf::Config::getBool("vp6_worker", true);
-    s_gpu = pf::Config::getBool("vp6_gpu", true);
     s_core = pf::Config::getInt("vp6_core", 1);
     const int cores = pf::cores::core3For(pf::cores::UseMovie) ? 4 : 3;
     if (s_core >= cores)
@@ -305,41 +299,32 @@ void loadSettings()
     s_bodyMutex = new pf::LwMutex("vp6 frame");
     vp6::setMemoryBase(uintptr_t(win32::g_guestBase));
     char where[64] = "";
-    if (s_native || s_shadow)
+    if (s_core >= 0)
     {
-        if (s_core >= 0)
-        {
-            s_bodyThreadMutex = new pf::LwMutex("vp6 body");
-            s_bodyThread.start(pf::Thread::Cpu0 << s_core);
-        }
-        // One reconstruction thread on each other core.
-        const int decodeCore = s_core >= 0 ? s_core : pf::cores::core(pf::cores::Helper);
-        int masks[MaxWorkers];
-        int workers = 0;
-        for (int core = 0; core < cores && s_worker; ++core)
-        {
-            if (core != decodeCore && workers < MaxWorkers)
-            {
-                masks[workers++] = pf::Thread::Cpu0 << core;
-                const size_t used = strlen(where);
-                snprintf(where + used, sizeof(where) - used, "%s%d", workers == 1 ? "" : ",", core);
-            }
-        }
-        if (workers != 0)
-            s_pipeline.start(masks, workers);
+        s_bodyThreadMutex = new pf::LwMutex("vp6 body");
+        s_bodyThread.start(pf::Thread::Cpu0 << s_core);
     }
-    if (!s_native && !s_shadow)
-        pf::logInfo("vp6: guest decoder, CPU colour conversion");
-    else
+    // One reconstruction thread on each other core.
+    const int decodeCore = s_core >= 0 ? s_core : pf::cores::core(pf::cores::Helper);
+    int masks[MaxWorkers];
+    int workers = 0;
+    for (int core = 0; core < cores; ++core)
     {
-        char decoder[32] = "the game's decode thread";
-        if (s_core >= 0)
-            snprintf(decoder, sizeof(decoder), "a thread on core %d", s_core);
-        pf::logInfo("vp6: native decoder on %s%s%s%s, %s colour conversion", decoder,
-                    where[0] ? ", reconstruction threads on cores " : "", where,
-                    s_shadow ? ", compared with the guest (shadow_vp6)" : "",
-                    s_gpu && s_native && !s_shadow ? "GPU" : "CPU");
+        if (core != decodeCore && workers < MaxWorkers)
+        {
+            masks[workers++] = pf::Thread::Cpu0 << core;
+            const size_t used = strlen(where);
+            snprintf(where + used, sizeof(where) - used, "%s%d", workers == 1 ? "" : ",", core);
+        }
     }
+    if (workers != 0)
+        s_pipeline.start(masks, workers);
+    char decoder[32] = "the game's decode thread";
+    if (s_core >= 0)
+        snprintf(decoder, sizeof(decoder), "a thread on core %d", s_core);
+    pf::logInfo("vp6: native decoder on %s%s%s%s, %s colour conversion", decoder,
+                where[0] ? ", reconstruction threads on cores " : "", where,
+                s_shadow ? ", compared with the guest (shadow_vp6)" : "", s_shadow ? "CPU" : "GPU");
 }
 
 void recordTime(uint32_t us)
@@ -351,14 +336,13 @@ void recordTime(uint32_t us)
         // Averages per frame in milliseconds.
         const double n = s_statCount * 1000.0;
         char stages[192] = "";
-        if (s_native)
-            snprintf(stages, sizeof(stages), " (header %.2f, setup %.2f, rows %.1f, waiting %.1f, end %.2f; "
-                     "reconstruction %.1f ms on all threads, %u of %u rows on the decoding thread)",
-                     double(s_headerSum) / n, double(s_times.setup) / n, double(s_times.decode) / n,
-                     double(s_times.wait) / n, double(s_times.end) / n, double(s_times.reconstruct) / n,
-                     s_times.ownRows, s_times.rows);
-        pf::logInfo("vp6: %d frames, %s decode avg %.1f ms, max %.1f ms%s; %d conversions avg %.2f ms, max %.2f ms, "
-                    "%d as planes for the GPU", s_statCount, s_native ? "native" : "guest", double(s_statSum) / n,
+        snprintf(stages, sizeof(stages), " (header %.2f, setup %.2f, rows %.1f, waiting %.1f, end %.2f; "
+                 "reconstruction %.1f ms on all threads, %u of %u rows on the decoding thread)",
+                 double(s_headerSum) / n, double(s_times.setup) / n, double(s_times.decode) / n,
+                 double(s_times.wait) / n, double(s_times.end) / n, double(s_times.reconstruct) / n,
+                 s_times.ownRows, s_times.rows);
+        pf::logInfo("vp6: %d frames, native decode avg %.1f ms, max %.1f ms%s; %d conversions avg %.2f ms, max %.2f ms, "
+                    "%d as planes for the GPU", s_statCount, double(s_statSum) / n,
                     s_statMax / 1000.0, stages, s_convertCount,
                     s_convertCount ? double(s_convertSum) / s_convertCount / 1000.0 : 0.0, s_convertMax / 1000.0,
                     s_convertGpu);
@@ -638,13 +622,6 @@ void sub_87f970(win32::WinApplication* app, x86::CPU& cpu)
         decodeShadow(app, cpu, instance, data);
         return;
     }
-    if (!s_native)
-    {
-        const uint32_t start = pf::perf::now();
-        sub_87f970_guest(app, cpu);
-        recordTime(pf::perf::now() - start);
-        return;
-    }
     recordTime(decodeNative(app, cpu, instance, data, false));
     cpu.eax = 0;
     cpu.esp += 4;
@@ -659,7 +636,7 @@ void sub_57dff0(win32::WinApplication* app, x86::CPU& cpu)
     uint32_t args[9];
     for (int i = 0; i < 9; ++i)
         args[i] = rc::ld32(cpu.esp + 4 + 4 * x86::reg32(i));
-    if (args[8] != 1 || !(s_native || s_shadow))
+    if (args[8] != 1)
     {
         sub_57dff0_guest(app, cpu);
         return;
@@ -668,7 +645,7 @@ void sub_57dff0(win32::WinApplication* app, x86::CPU& cpu)
     if (s_shadow)
         convertShadow(app, cpu, args);
     else
-        convertNative(cpu, args, s_gpu);
+        convertNative(cpu, args, true);
     const uint32_t elapsed = pf::perf::now() - start;
     s_convertSum += elapsed;
     s_convertMax = std::max(s_convertMax, elapsed);

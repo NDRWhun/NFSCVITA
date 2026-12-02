@@ -1,5 +1,5 @@
 // Native front end object update: FEPackage::UpdateObject with its groups, script tracks and key interpolation in
-// one pass; its other callees run as guest calls. feng_native=0 runs the translated code.
+// one pass; its other callees run as guest calls.
 
 #include "feng.h"
 
@@ -46,15 +46,6 @@ const x86::reg32 FlagAnimating = 0x1000000;
 const x86::reg32 FlagsDirtyAny = 0x1c00000;
 const x86::reg32 FlagDirty = 0x2000000;
 const x86::reg32 FlagForceTracks = 0x400000;
-
-int s_native = -1;
-
-bool fengNative()
-{
-    if (s_native < 0)
-        s_native = pf::Config::getBool("feng_native", true) ? 1 : 0;
-    return s_native != 0;
-}
 
 x86::reg32 floatBits(float value)
 {
@@ -905,11 +896,6 @@ namespace native
 // FEPackage::UpdateObject (0x5fcdc0, thiscall: object, tick; ret 8).
 void sub_5fcdc0(win32::WinApplication* app, x86::CPU& cpu)
 {
-    if (!fengNative())
-    {
-        sub_5fcdc0_guest(app, cpu);
-        return;
-    }
     const x86::reg32 esp0 = cpu.esp;
     Update update{ app, cpu, cpu.ecx };
     Result result;

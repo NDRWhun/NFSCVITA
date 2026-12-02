@@ -16,6 +16,7 @@
 #include <lib/registry.h>
 #include <platform/config.h>
 #include <platform/cores.h>
+#include <platform/faulthandler.h>
 #include <platform/gxm.h>
 #include <platform/hostheap.h>
 #include <platform/log.h>
@@ -129,6 +130,7 @@ int main(int, char**)
     pf::logSetAsync(pf::Config::getBool("log_async", false));
     pf::perf::init(pf::Config::getBool("perf_log", pf::Config::getBool("bench", false)));
     pf::watchdog::start();
+    pf::faulthandler::start();
 #ifdef NFSC_PGO_GENERATE
     pf::pgo::start(dataPath(pf::pgo::FileName).c_str());
 #endif

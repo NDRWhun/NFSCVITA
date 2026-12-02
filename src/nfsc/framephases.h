@@ -60,7 +60,7 @@ void serialBarrier(SerialRegion region, uint32_t site);
 // begins: the time between is SerialPost.
 void firstFlushEnd();
 void frontEndEntry();
-// display_frontend: the display thread's waits for FEManager::Update at FEngine::Render, and the waits that ran out.
+// The display thread's waits for FEManager::Update at FEngine::Render, and the waits that ran out.
 void frontEndWait(uint32_t microseconds, bool timedOut);
 // Game thread: the loading work of the serial part by piece (a section activation left for World_Service, MainLoop's
 // resource service, its queued file callbacks and TrackStreamer::ServiceNonGameState left for the barrier): one that

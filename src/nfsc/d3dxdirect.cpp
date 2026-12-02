@@ -1,4 +1,4 @@
-// D3DX maths without the import call path (d3dx_direct=1): the import thunks of D3DXMatrixMultiply,
+// D3DX maths without the import call path: the import thunks of D3DXMatrixMultiply,
 // D3DXVec4Transform and D3DXVec3Transform and the game's wrappers around them (0x70e040, 0x70e060, 0x70e080 and
 // 0x46efb0, 0x46efd0, 0x46efe0) call the shim's D3DX function directly. Each leaves eax, ecx, edx and esp as its
 // translated body does; the arguments and return addresses those bodies push lie below the caller's esp and are not
@@ -54,12 +54,6 @@ enum Function
 };
 
 const char* const s_names[] = { "D3DXMatrixMultiply", "D3DXVec4Transform", "D3DXVec3Transform" };
-
-bool enabled()
-{
-    static const bool s_on = pf::Config::getBool("d3dx_direct", true);
-    return s_on;
-}
 
 bool shadowOn()
 {
@@ -159,10 +153,10 @@ void shadow(win32::WinApplication* app, x86::CPU& cpu, Function f, Body guest, B
                     s_differ.load(std::memory_order_relaxed));
 }
 
-// The native body when the switch is on and the import bound, else the translated one; both under the shadow.
+// The native body when the import is bound, else the translated one; both under the shadow.
 void dispatch(win32::WinApplication* app, x86::CPU& cpu, Function f, Body guest, Body native, uint32_t function)
 {
-    if (!bound(f) || !(enabled() || shadowOn()))
+    if (!bound(f))
         return guest(app, cpu);
     if (shadowOn())
         return shadow(app, cpu, f, guest, native, function);

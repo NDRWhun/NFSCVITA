@@ -29,7 +29,7 @@ void configure();
 // a display call ran beside it.
 void afterBarrier(win32::WinApplication* app, x86::CPU& cpu);
 // Game thread at MainLoop's barrier before FEManager::Update, after the deferred resource service and file callbacks:
-// MainLoop's TrackStreamer::ServiceNonGameState left for it (stream_unactivate_defer).
+// MainLoop's TrackStreamer::ServiceNonGameState left for it.
 void deferredNonGameState(win32::WinApplication* app, x86::CPU& cpu);
 
 }}

@@ -48,7 +48,7 @@ uint32_t levelOffset(Format format, uint32_t width, uint32_t height, uint32_t le
 uint32_t chainBytes(Format format, uint32_t width, uint32_t height, uint32_t levels);
 // Distance between cube faces in the GPU layout.
 uint32_t faceStride(Format format, uint32_t width, uint32_t height, uint32_t levels);
-// Distance between cube faces as the GPU samples them (setting cube_layout=1; faceStride is the packed layout).
+// Distance between cube faces as the GPU samples them (faceStride is the packed layout).
 uint32_t gpuCubeFaceStride(Format format, uint32_t width, uint32_t height);
 // Bytes of the GPU layout: one face, or six for a cube.
 uint32_t totalBytes(Format format, uint32_t width, uint32_t height, uint32_t levels, bool cube);

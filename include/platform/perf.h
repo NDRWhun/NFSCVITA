@@ -53,7 +53,8 @@ enum Overlap
     OverlapBarrierUs,       // game thread waiting at the barrier
     OverlapDisplayUs,       // display thread running the call
     OverlapHolds,           // display thread taking the execution lock for a shim
-    OverlapHoldUs,
+    OverlapHoldUs,          // waiting for it
+    OverlapHeldUs,          // holding it for FEngine::Render
     OverlapDisplayWaits,    // display thread waiting for a host lock the port takes for game state
     OverlapDisplayWaitUs,
     OverlapGameWaits,       // other threads waiting for such a lock
@@ -79,7 +80,7 @@ enum Audio
     AudioBarrierUs,         // game thread waiting for a running update at a barrier
     AudioEarlyBarriers,     // barriers before the next frame's own one
     AudioInterleaved,       // game thread taking the audio System lock while an update runs on the audio thread
-    AudioBatchWaitUs,       // audio_lock_batch: waiting for the audio System lock before an update
+    AudioBatchWaitUs,       // batched lock: waiting for the audio System lock before an update
     AudioBatchHeldUs,       // holding it through the update
     AudioBatchReleases,     // given up while the update blocked on something else
     AudioCount

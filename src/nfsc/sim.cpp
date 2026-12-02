@@ -1,12 +1,10 @@
 // Native replacements of hot simulation functions (road navigation, collision): the same double-precision steps
-// and float stores as the translated x87 code, guest stack locals as host locals. hot_native=0 runs the translated
-// bodies instead.
+// and float stores as the translated x87 code, guest stack locals as host locals.
 
 #include "sim.h"
 #include "shadow.h"
 
 #include <native.h>
-#include <platform/config.h>
 #include <platform/log.h>
 #include <recomp.h>
 
@@ -30,7 +28,6 @@ void sub_7fb180_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_7f8930_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_7e7d40_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_7e7eb0_guest(win32::WinApplication* app, x86::CPU& cpu);
-void sub_7ecc70(win32::WinApplication* app, x86::CPU& cpu);
 void sub_8088e0_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_8078f0(win32::WinApplication* app, x86::CPU& cpu);
 void sub_8078f0_guest(win32::WinApplication* app, x86::CPU& cpu);
@@ -49,15 +46,6 @@ void sub_7ec920(win32::WinApplication* app, x86::CPU& cpu);
 
 namespace
 {
-
-int s_native = -1;
-
-bool useNative()
-{
-    if (s_native < 0)
-        s_native = pf::Config::getBool("hot_native", true) ? 1 : 0;
-    return s_native != 0;
-}
 
 x86::reg32 arg(const x86::CPU& cpu, int index)
 {
@@ -200,33 +188,6 @@ bool inTriangle(x86::reg32 tri, double px, double pz, double zero, double& last)
     const double c3 = (v(0x20) - v(0)) * (pz - v(8)) - (v(0x28) - v(8)) * (px - v(0));
     last = c3;
     return c3 >= zero;
-}
-
-int s_roadnav = -1;
-
-bool roadnavNative()
-{
-    if (s_roadnav < 0)
-        s_roadnav = pf::Config::getBool("roadnav_native", true) ? 1 : 0;
-    return s_roadnav != 0;
-}
-
-int s_roadnav2 = -1;
-
-bool roadnav2Native()
-{
-    if (s_roadnav2 < 0)
-        s_roadnav2 = pf::Config::getBool("roadnav2_native", true) ? 1 : 0;
-    return s_roadnav2 != 0;
-}
-
-int s_roadnav3 = -1;
-
-bool roadnav3Native()
-{
-    if (s_roadnav3 < 0)
-        s_roadnav3 = pf::Config::getBool("roadnav3_native", true) ? 1 : 0;
-    return s_roadnav3 != 0;
 }
 
 // Road spline system solve (cdecl: system, factors, right-hand side), 0x7ecc70: forward elimination of the
@@ -522,23 +483,13 @@ void sub_7f9570(win32::WinApplication* app, x86::CPU& cpu)
                    { { cpu.esp, 28 }, { roadPoint(arg(cpu, 0), first), span } });
         return;
     }
-    if (!useNative())
-    {
-        sub_7f9570_guest(app, cpu);
-        return;
-    }
     tensionPass(app, cpu, arg(cpu, 0), arg(cpu, 1), arg(cpu, 2), arg(cpu, 3), arg(cpu, 4), arg(cpu, 5));
     cpu.esp += 4;
 }
 
 // Point (x, z) inside a collision triangle (cdecl: point, triangle), 0x7e83e0: al 1 inside or on an edge.
-void sub_7e83e0(win32::WinApplication* app, x86::CPU& cpu)
+void sub_7e83e0(win32::WinApplication*, x86::CPU& cpu)
 {
-    if (!useNative())
-    {
-        sub_7e83e0_guest(app, cpu);
-        return;
-    }
     const x86::reg32 point = arg(cpu, 0);
     const x86::reg32 tri = arg(cpu, 1);
     const double zero = rc::ldf32a(0x9c248c);
@@ -556,11 +507,6 @@ void sub_7e83e0(win32::WinApplication* app, x86::CPU& cpu)
 // below it over all lists, copying it into the position; returns 1 when the cached face was not used.
 void sub_7fc550(win32::WinApplication* app, x86::CPU& cpu)
 {
-    if (!useNative())
-    {
-        sub_7fc550_guest(app, cpu);
-        return;
-    }
     const x86::reg32 ret = cpu.esp;
     // The guest frame: the face normal at +0x1c, written by 0x403f10.
     const x86::reg32 frame = ret - 0x28;
@@ -692,13 +638,8 @@ void sub_7fc550(win32::WinApplication* app, x86::CPU& cpu)
 // Next triangle of a packed collision strip (thiscall: entries, index, origin, triangle), 0x7e7d40: the last two
 // vertices move down, the third is the entry's 16-bit coordinates times the scale at 0xa7ad44 plus origin, then the
 // entry's 16-bit flags.
-void sub_7e7d40(win32::WinApplication* app, x86::CPU& cpu)
+void sub_7e7d40(win32::WinApplication*, x86::CPU& cpu)
 {
-    if (!useNative())
-    {
-        sub_7e7d40_guest(app, cpu);
-        return;
-    }
     const x86::reg32 index = arg(cpu, 0);
     const x86::reg32 origin = arg(cpu, 1);
     const x86::reg32 out = arg(cpu, 2);
@@ -725,13 +666,8 @@ void sub_7e7d40(win32::WinApplication* app, x86::CPU& cpu)
 
 // Squared distance (x, z) from a point to a segment (thiscall: segment, point), 0x7e7eb0: the segment's end points
 // at +0 and +0x10, its inverse squared length at +0x1c; returned in st0.
-void sub_7e7eb0(win32::WinApplication* app, x86::CPU& cpu)
+void sub_7e7eb0(win32::WinApplication*, x86::CPU& cpu)
 {
-    if (!useNative())
-    {
-        sub_7e7eb0_guest(app, cpu);
-        return;
-    }
     const x86::reg32 segment = cpu.ecx;
     const x86::reg32 slot = cpu.esp + 4;
     const double w = rc::ldf32(segment + 0x1c);
@@ -783,11 +719,6 @@ void sub_7f8930(win32::WinApplication* app, x86::CPU& cpu)
     if (shadowOn())
     {
         shadowCall("closest point passed 0x7f8930", app, cpu, &sub_7f8930_guest, &sub_7f8930, { { cpu.esp, 20 } });
-        return;
-    }
-    if (!useNative())
-    {
-        sub_7f8930_guest(app, cpu);
         return;
     }
     const x86::reg32 entry = cpu.esp;
@@ -857,11 +788,6 @@ void sub_7fb180(win32::WinApplication* app, x86::CPU& cpu)
     if (shadowOn())
     {
         shadowCall("best line curvature 0x7fb180", app, cpu, &sub_7fb180_guest, &sub_7fb180, { { cpu.esp, 12 } });
-        return;
-    }
-    if (!useNative())
-    {
-        sub_7fb180_guest(app, cpu);
         return;
     }
     const x86::reg32 entry = cpu.esp;
@@ -1130,7 +1056,7 @@ void sub_7f8bd0(win32::WinApplication* app, x86::CPU& cpu)
         return;
     }
     // Row counts outside the guest frame's matrix (68 rows of 5) take the translated body.
-    if (!useNative() || sreg32(rows) < 1 || sreg32(rows) > 68)
+    if (sreg32(rows) < 1 || sreg32(rows) > 68)
     {
         sub_7f8bd0_guest(app, cpu);
         return;
@@ -1166,24 +1092,7 @@ void sub_7f8bd0(win32::WinApplication* app, x86::CPU& cpu)
     native::sub_7ec920(app, cpu);
     if (cpu.terminate)
         return;
-    if (roadnavNative())
-    {
-        solveSystem(cpu, frame + 0x120, frame + 0x680, out);
-        cpu.ebx = ebx;
-        cpu.ebp = ebp;
-        cpu.esi = esi;
-        cpu.esp = entry + 4;
-        return;
-    }
-    rc::st32(frame - 12, out);
-    rc::st32(frame - 16, frame + 0x680);
-    rc::st32(frame - 20, frame + 0x120);
-    cpu.ecx = frame + 0x680;
-    cpu.edx = frame + 0x120;
-    cpu.esp = frame - 24;
-    sub_7ecc70(app, cpu);
-    if (cpu.terminate)
-        return;
+    solveSystem(cpu, frame + 0x120, frame + 0x680, out);
     cpu.ebx = ebx;
     cpu.ebp = ebp;
     cpu.esi = esi;
@@ -1264,11 +1173,6 @@ void sub_7f9d90(win32::WinApplication* app, x86::CPU& cpu)
     {
         shadowCall("smoothing pass 0x7f9d90", app, cpu, &sub_7f9d90_guest, &sub_7f9d90,
                    { { cpu.esp, 20 }, { points, sreg32(count) > 0 ? count << 6 : 0 } }, LiveEaxEbxEbp);
-        return;
-    }
-    if (!useNative() || !roadnav2Native())
-    {
-        sub_7f9d90_guest(app, cpu);
         return;
     }
     const double zero = rc::ldf32a(0x9c248c);
@@ -1452,11 +1356,6 @@ void sub_8088e0(win32::WinApplication* app, x86::CPU& cpu)
         shadowCall("occluded position 0x8088e0", app, cpu, &sub_8088e0_guest, &sub_8088e0,
                    { { entry, 12 }, { self, 0x16c }, { ring, capacity <= 1024 ? 0x10 + (capacity << 6) : 0 } },
                    CalleeSaved);
-        return;
-    }
-    if (!useNative() || !roadnav2Native())
-    {
-        sub_8088e0_guest(app, cpu);
         return;
     }
     auto finish = [&]() { cpu.esp = entry + 12; };
@@ -2029,11 +1928,6 @@ void sub_8078f0(win32::WinApplication* app, x86::CPU& cpu)
         shadowCall("road cookies 0x8078f0", app, cpu, &sub_8078f0_guest, &sub_8078f0,
                    { { self, 0x184 }, { points, sreg32(count) > 0 && count <= 1024 ? count << 6 : 0 } },
                    LiveEbxEbpEdi);
-        return;
-    }
-    if (!useNative() || !roadnav3Native())
-    {
-        sub_8078f0_guest(app, cpu);
         return;
     }
     auto finish = [&]() { cpu.esp = entry + 0x18; };

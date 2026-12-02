@@ -37,22 +37,9 @@ enum : uint32_t
     ViewportWords = offsetof(FixedState, viewport) / 4
 };
 
-// stamp_pairs (default 1): the constant stamps are written two registers per step with a single last one; 0: one
-// loop over the registers.
-bool stampPairs()
-{
-    static const bool s_pairs = pf::Config::getBool("stamp_pairs", true);
-    return s_pairs;
-}
-
+// The constant stamps are written two registers per step with a single last one.
 void writeStamps(uint64_t* stamps, uint64_t stamp, uint32_t count)
 {
-    if (!stampPairs())
-    {
-        for (uint32_t i = 0; i < count; ++i)
-            stamps[i] = stamp;
-        return;
-    }
     uint32_t i = 0;
 #if defined(__clang__)
 #pragma clang loop vectorize(disable)
@@ -369,8 +356,6 @@ char s_captureName[40];
 
 void Device::beginCapture()
 {
-    if (m_transformSetting < 0)
-        m_transformSetting = std::min(std::max(pf::Config::getInt("gpu_transform", 1), 0), 1);
     const uint32_t request = s_captureRequest.load(std::memory_order_acquire);
     if (request && !m_captureFrames)
     {
@@ -380,13 +365,15 @@ void Device::beginCapture()
         m_captureIndex = 0;
         s_captureRequest.store(0, std::memory_order_release);
     }
-    m_transformMode = m_transformSetting;
+    m_transformMode = 1;
+    m_turnOff = false;
     m_frame->capture[0] = 0;
     if (!m_captureFrames)
         return;
     if (m_captureTurns)
     {
         m_transformMode = m_captureIndex == 1 ? 1 : 0;
+        m_turnOff = m_captureIndex != 1;
         snprintf(m_frame->capture, sizeof(m_frame->capture), "%s_%c", m_captureName, char('a' + m_captureIndex));
     }
     else
@@ -625,6 +612,8 @@ HRESULT Device::draw(WinApplication* app, x86::CPU& cpu, DWORD type, UINT primit
         vertexStorage->lastUse = f->index;
     if (indexStorage)
         indexStorage->lastUse = f->index;
+    if (m_envNotes)
+        m_envNotes->push_back(EnvNote{ f->drawCount, vertexStorage, indexStorage });
     m_lastDraw = f->drawCount;
     pf::layers::count(pf::layers::CountDeviceDraws);
 #if NFSC_RENDER_CHECK
@@ -740,6 +729,8 @@ void Device::nativeDraw(WinApplication* app, x86::CPU& cpu, const NativeGeometry
     }
     geometry.vertexStorage->lastUse = f->index;
     geometry.indexStorage->lastUse = f->index;
+    if (m_envNotes)
+        m_envNotes->push_back(EnvNote{ f->drawCount, geometry.vertexStorage, geometry.indexStorage });
     m_lastDraw = f->drawCount;
     ++m_drawSerial;
     ++f->drawCount;
@@ -802,6 +793,8 @@ uint32_t* Device::compactDraw(WinApplication* app, x86::CPU& cpu, const NativeGe
                                                          vp.MinZ, vp.MaxZ });
         geometry.vertexStorage->lastUse = f->index;
         geometry.indexStorage->lastUse = f->index;
+        if (m_envNotes)
+            m_envNotes->push_back(EnvNote{ index, geometry.vertexStorage, geometry.indexStorage });
         m_lastDraw = index;
         ++m_drawSerial;
         ++f->drawCount;

@@ -564,8 +564,6 @@ std::string bankName(x86::reg32 bank)
     return name;
 }
 
-bool s_native = true;
-
 // The recompiled routine with this hash, or nullptr.
 win32::MethodPtr nativeRoutine(uint64_t hash)
 {
@@ -588,8 +586,7 @@ std::shared_ptr<Routine> routineAt(x86::reg32 address)
     if (!findRoutine(address, location))
         return nullptr;
     std::shared_ptr<Routine> routine = Decoder(location).run();
-    if (s_native)
-        routine->native = nativeRoutine(routine->hash);
+    routine->native = nativeRoutine(routine->hash);
     unsigned calls = 0;
     for (const Instruction& in : routine->code)
         calls += in.op == Op::Call;
@@ -663,7 +660,6 @@ void changed(x86::reg32 address, x86::reg32 size)
 
 void install()
 {
-    s_native = pf::Config::getBool("bank_native", true);
     installLibrary();
     win32::setForeignCodeResolver(&resolve);
     win32::setForeignCodeObserver(&changed);

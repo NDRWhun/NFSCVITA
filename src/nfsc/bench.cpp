@@ -344,7 +344,7 @@ void configureCaptures()
     s_captureTurns = pf::Config::getBool("bench_capture_turns", false);
     if (!s_captures.empty())
         pf::logInfo("bench: %u screen captures from %.1f s%s", unsigned(s_captures.size()), s_captures.front(),
-                    s_captureTurns ? ", three frames each (gpu_transform 0, 1, 0)" : "");
+                    s_captureTurns ? ", three frames each (GPU transform 0, 1, 0)" : "");
 }
 
 // Requests the capture of the next frame once the bench time reaches the next capture second.
@@ -357,8 +357,7 @@ void captureFrames()
     if (s_captureTurns)
         snprintf(name, sizeof(name), "%s_%05u", s_roam ? "roam" : "race", tenths);
     else
-        snprintf(name, sizeof(name), "%s_%05u_t%d", s_roam ? "roam" : "race", tenths,
-                 pf::Config::getInt("gpu_transform", 1));
+        snprintf(name, sizeof(name), "%s_%05u_t1", s_roam ? "roam" : "race", tenths);
     win32::d3d9::direct::requestCapture(name, s_captureTurns);
     ++s_nextCapture;
 }

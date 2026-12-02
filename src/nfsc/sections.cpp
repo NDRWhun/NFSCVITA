@@ -1,5 +1,4 @@
-// VisibleSectionManager::FindClosestBoundary (0x7a03e0, thiscall: list head; point, distance out; ret 8) natively
-// (boundary_native), with its leaf callees bBoundingBoxIsInside 0x46fcc0, VisibleSectionBoundary::IsPointInside
+// VisibleSectionManager::FindClosestBoundary (0x7a03e0, thiscall: list head; point, distance out; ret 8) natively, with its leaf callees bBoundingBoxIsInside 0x46fcc0, VisibleSectionBoundary::IsPointInside
 // 0x79b620 and GetDistanceOutside 0x79b970, bDistToLine 0x4702d0 and bNormalize 0x46f690 inlined: x87 steps in double,
 // the stores to single precision where the translated code makes them. shadow_boundary plans each call natively
 // without its list move and compares the translated call's result, distance and list front.
@@ -34,16 +33,8 @@ namespace
 const x86::reg32 NoBoundaryDistance = 0x4b18967f;   // 9999999.0f
 const unsigned MaxReports = 16;
 
-int s_native = -1;
 int s_shadow = -1;
 unsigned s_compared = 0, s_differ = 0, s_reports = 0;
-
-bool nativeOn()
-{
-    if (s_native < 0)
-        s_native = pf::Config::getBool("boundary_native", true) ? 1 : 0;
-    return s_native != 0;
-}
 
 bool shadowOn()
 {
@@ -247,10 +238,8 @@ void findClosestBoundary(win32::WinApplication* app, x86::CPU& cpu)
 {
     if (shadowOn())
         shadow(app, cpu);
-    else if (nativeOn())
-        findClosestBoundaryNative(app, cpu);
     else
-        sub_7a03e0_guest(app, cpu);
+        findClosestBoundaryNative(app, cpu);
 }
 
 namespace
@@ -264,41 +253,18 @@ const float MaxOutside = 0.1f;
 // Longest list the copy walks.
 const size_t MaxNodes = 65536;
 
-int s_copyOn = -1;
 // The lists' order when the overlapped display call started (game thread), then the display thread's.
 bool s_copied = false;
 std::vector<x86::reg32> s_boundaries;
 std::vector<x86::reg32> s_drivables;
-// Nodes the display thread moved to the front of a list (head, node), in order. With section_copy_late the display
-// thread reads the copy only after s_copyPending (below) is clear.
+// Nodes the display thread moved to the front of a list (head, node), in order. The display thread reads the copy
+// only after s_copyPending (below) is clear.
 std::vector<std::pair<x86::reg32, x86::reg32>> s_moves;
-// Check at the barrier: the drivable sections the display thread's lookups returned, the depth table's count and
-// address at the copy, the calls with a copy, its lookups, the calls whose lists or depth table changed during the
-// call and the returned sections no longer in the list then.
-std::vector<x86::reg32> s_results;
-x86::reg32 s_depthCount = 0, s_depthTable = 0;
-unsigned s_copyCalls = 0, s_copyLookups = 0, s_copyChanged = 0, s_copyStale = 0, s_copyReports = 0;
+// The calls with a copy and its lookups.
+unsigned s_copyCalls = 0, s_copyLookups = 0;
 
-bool copyOn()
-{
-    if (s_copyOn < 0)
-        s_copyOn = pf::Config::getBool("section_copy", true) ? 1 : 0;
-    return s_copyOn != 0;
-}
-
-// section_copy_check=0 leaves out the check of the copy at each barrier (it only reports).
-int s_checkOn = -1;
-
-bool checkOn()
-{
-    if (s_checkOn < 0)
-        s_checkOn = pf::Config::getBool("section_copy_check", false) ? 1 : 0;
-    return s_checkOn != 0;
-}
-
-// section_copy_late: set from before the display thread starts until the game thread has taken the copy; the display
-// thread's waits for it (perf_log).
-int s_lateOn = -1;
+// Set from before the display thread starts until the game thread has taken the copy; the display thread's waits for
+// it (perf_log).
 std::atomic<bool> s_copyPending{false};
 std::atomic<uint32_t> s_copyWaits{0};
 std::atomic<uint32_t> s_copyWaitUs{0};
@@ -333,48 +299,10 @@ x86::reg32 drivableSection(int number)
         if (int16_t(rc::ld16(node + 0xc)) == number)
         {
             moveCopyToFront(s_drivables, i, DrivableHead);
-            s_results.push_back(node);
             return node;
         }
     }
     return 0;
-}
-
-// The list's members, sorted, as now in guest memory and in the copy: equal unless the list changed during the call.
-bool sameMembers(x86::reg32 head, const std::vector<x86::reg32>& copy, std::vector<x86::reg32>& live)
-{
-    if (!copyList(head, live) || live.size() != copy.size())
-        return false;
-    std::vector<x86::reg32> copied(copy);
-    std::sort(live.begin(), live.end());
-    std::sort(copied.begin(), copied.end());
-    return live == copied;
-}
-
-// Game thread at the barrier: the copied lists against the lists now, and the returned sections against the list.
-void checkCopy()
-{
-    static std::vector<x86::reg32> s_liveBoundaries, s_liveDrivables;
-    const bool boundaries = sameMembers(Manager, s_boundaries, s_liveBoundaries);
-    const bool drivables = sameMembers(DrivableHead, s_drivables, s_liveDrivables);
-    const bool depth = rc::ld32(Manager + 0x5c) == s_depthCount && rc::ld32(Manager + 0x60) == s_depthTable;
-    unsigned stale = 0;
-    for (const x86::reg32 result : s_results)
-    {
-        if (!std::binary_search(s_liveDrivables.begin(), s_liveDrivables.end(), result))
-            ++stale;
-    }
-    s_copyStale += stale;
-    if (boundaries && drivables && depth && !stale)
-        return;
-    ++s_copyChanged;
-    if (s_copyReports >= MaxReports)
-        return;
-    ++s_copyReports;
-    pf::logInfo("section_copy: call %u: lists changed during the display call (boundaries %s, drivable sections %s, "
-                "depth table %s), %u of %u returned sections not in the list", s_copyCalls,
-                boundaries ? "same" : "changed", drivables ? "same" : "changed", depth ? "same" : "changed", stale,
-                unsigned(s_results.size()));
 }
 
 }
@@ -382,24 +310,11 @@ void checkCopy()
 void copyForDisplay()
 {
     s_moves.clear();
-    s_results.clear();
     s_moves.reserve(256);
-    s_results.reserve(256);
-    s_copied = copyOn() && copyList(Manager, s_boundaries) && copyList(DrivableHead, s_drivables);
+    s_copied = copyList(Manager, s_boundaries) && copyList(DrivableHead, s_drivables);
     if (s_copied)
-    {
         ++s_copyCalls;
-        s_depthCount = rc::ld32(Manager + 0x5c);
-        s_depthTable = rc::ld32(Manager + 0x60);
-    }
     s_copyPending.store(false, std::memory_order_release);
-}
-
-bool lateCopy()
-{
-    if (s_lateOn < 0)
-        s_lateOn = pf::Config::getBool("section_copy_late", true) ? 1 : 0;
-    return s_lateOn != 0;
 }
 
 void beginLateCopy()
@@ -426,8 +341,6 @@ void takeCopyWaits(uint32_t& count, uint32_t& microseconds)
 
 void replayDisplayMoves()
 {
-    if (s_copied && checkOn())
-        checkCopy();
     s_copied = false;
     for (const std::pair<x86::reg32, x86::reg32>& move : s_moves)
     {
@@ -512,9 +425,7 @@ bool findDrivableOnCopy(win32::WinApplication* app, x86::CPU& cpu)
 void logShadow()
 {
     if (s_copyCalls)
-        pf::logInfo("section_copy: %u display calls on a copy, %u lookups, %u calls whose lists changed during the "
-                    "call, %u returned sections not in the list at the barrier", s_copyCalls, s_copyLookups,
-                    s_copyChanged, s_copyStale);
+        pf::logInfo("section copy: %u display calls on a copy, %u lookups", s_copyCalls, s_copyLookups);
     if (s_shadow <= 0)
         return;
     pf::logInfo("shadow_boundary: %u calls compared, %u differ", s_compared, s_differ);

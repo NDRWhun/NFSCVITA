@@ -9,7 +9,7 @@
 namespace nfsc { namespace overlap {
 
 // Game thread, holding the execution lock, as a display call starts beside it (gamestate.cpp): before the display
-// thread is started, and just after it (section_copy_late takes the section list copy there).
+// thread is started, and just after it (the section list copy is taken there).
 void starting();
 void started();
 // Game thread at the barrier, after the display call: its events go to their queues (overlap.cpp), then the deferred
@@ -26,18 +26,16 @@ bool heapFreesPending(x86::reg32 pool);
 void immediateFrees(int pool);
 
 // Game thread, before CheckQueuedFileCallbacks: waits for a running display call when the first finished queued file
-// has its callback to run (section, stream pack and car loads). With file_callback_defer, in MainLoop's
-// ServiceResourceLoading it returns true instead: the callbacks are skipped and run at the frame's barrier.
+// has its callback to run (section, stream pack and car loads). In MainLoop's ServiceResourceLoading it returns true
+// instead: the callbacks are skipped and run at the frame's barrier.
 bool beforeQueuedFileCallbacks(win32::WinApplication* app, x86::CPU& cpu);
-// Game thread at MainLoop's barrier before FEManager::Update: MainLoop's resource service left for it
-// (resource_service_defer), then the queued file callbacks skipped this frame; with load_budget_ms either may be held
-// over to the next frame.
+// Game thread at MainLoop's barrier before FEManager::Update: MainLoop's resource service left for it, then the queued
+// file callbacks skipped this frame; with load_budget_ms either may be held over to the next frame.
 void deferredFileCallbacks(win32::WinApplication* app, x86::CPU& cpu);
 // Game thread: loading work of the frame's serial part (load_budget_ms counts it from the frame's barrier).
 void loadingWork(uint32_t microseconds);
 
-// Reads effect_lock: particle effects created and destroyed beside a running display call wait only while the display
-// call renders the particles, instead of for its end.
+// Reads load_budget_ms.
 void configure();
 // True on a thread other than the display thread while it changes an effect under the effects lock.
 bool insideEffectChange(const x86::CPU& cpu);

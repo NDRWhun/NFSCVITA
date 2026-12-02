@@ -747,7 +747,33 @@ enum Command : uint8_t
     CmdCompactBegin,        // header: flags << 8
     CmdCompactDraw,         // header: flags << 8; CompactDrawRecord (CompactCheckRecord with CompactCheck), its tail
     CmdCompactEnd,          // header: flags << 8; with CompactCheck the run's native::Pass
-    CmdView                 // header: slot << 8; render::ViewRegisters * 4 floats
+    CmdView,                // header: slot << 8; render::ViewRegisters * 4 floats
+    CmdEnvCapture           // EnvCaptureRecord, then its EnvNote entries (d3d9_envcache.h)
+};
+
+// A face of the car environment cube the game drew (kept for replays): its draws [firstDraw, endDraw) into the scene
+// firstScene's target, the release log count when it began, the eye and the capture's filter.
+struct EnvCaptureRecord
+{
+    uint32_t    face, firstDraw, endDraw, firstScene, releases, notes;
+    float       eye[3];
+    float       radius, minSize;
+};
+
+// The buffers a draw of a recorded face reads (null: the frame arena) and their in-place writes at the draw.
+struct EnvNote
+{
+    uint32_t                        draw;
+    const render::BufferStorage*    vertex;
+    const render::BufferStorage*    index;
+    uint32_t                        vertexWrites, indexWrites;
+
+    EnvNote(uint32_t d, const render::BufferStorage* v, const render::BufferStorage* i)
+        : draw(d), vertex(v), index(i),
+          vertexWrites(v ? v->writes.load(std::memory_order_relaxed) : 0),
+          indexWrites(i ? i->writes.load(std::memory_order_relaxed) : 0)
+    {
+    }
 };
 
 enum : DWORD
@@ -755,7 +781,10 @@ enum : DWORD
     // A render state word of the port: 0, or the GPU transform programs with view block slot value - 1
     // (Device::setView); not a Direct3D state.
     GpuTransformState = 255,
-    ViewSlots = 2
+    ViewSlots = 2,
+    // A render state word of the port: 1 draws a pass of the FE mask vertex program with its map-space version
+    // (render::VpFeMaskMap, the HUD line mesh's GPU fill); not a Direct3D state.
+    MapTransformState = 254
 };
 
 // Header flags of the compact commands.
@@ -846,7 +875,7 @@ struct NativeCheckRecord
     uint32_t                        vertexFloats, fragmentFloats;
 };
 
-// A draw of a compact effect run (draw_record): the state words and constant registers the run changed since its
+// A draw of a compact effect run: the state words and constant registers the run changed since its
 // previous draw, applied to the resolver's mirror (undone at the run's end), and the draw. Its tail: the stage
 // textures (MaxSamplers pointers) when textures is 1, states (word, value) pairs of FixedState words, ranges register
 // ranges (a word: pixel bank << 31 | first << 16 | count, then 4 floats a register).
@@ -1172,6 +1201,15 @@ public:
     // Native renderer (d3d9_native.cpp): the state draws read, the stage textures, the constant write counter.
     const FixedState& fixedState() const        { return m_state; }
     Object* stageTexture(uint32_t stage) const  { return m_state.textures[stage]; }
+    // The vertex declaration (null with an FVF), stream 0 and index buffer set.
+    VertexDeclaration* vertexDeclaration() const { return m_state.declaration; }
+    Buffer* streamSource(UINT* offset, UINT* stride) const
+    {
+        *offset = m_state.streamOffset;
+        *stride = m_state.streamStride;
+        return m_state.stream;
+    }
+    Buffer* indexBuffer() const                 { return m_state.indices; }
     uint64_t constantStamp() const              { return m_constantStamp; }
     // Logs of the fixed state words and the constant registers written: entry n of a log is at n % WriteLogSize,
     // and a reader that saw count c lost entries when the count moved more than WriteLogSize past it.
@@ -1200,7 +1238,7 @@ public:
     uint32_t lastDrawIndex() const              { return m_lastDraw; }
     // Render check build: the native renderer's draw for the recorded draw at index draw.
     void recordNativeCheck(uint32_t draw, const NativeGeometry& geometry, const NativeDraw& native);
-    // Compact runs (draw_record): records a draw of the run (geometry, viewport, CompactDrawRecord; first: the run's
+    // Compact runs: records a draw of the run (geometry, viewport, CompactDrawRecord; first: the run's
     // first, which opens it on the render thread) and returns where its tail goes after the textures (given when
     // textures is not null: marked read by the frame); the record stays without a draw when the frame cannot take
     // one.
@@ -1223,9 +1261,30 @@ public:
     // GPU transform: the view block of a slot (render::ViewRegisters registers) the draws with GpuTransformState
     // slot + 1 read; recorded when it changed, and again in each new frame.
     void setView(uint32_t slot, const float* registers);
-    // The gpu_transform of the frame being recorded: the setting, or 0 and 1 while frames are captured in turn
+    // The GPU transform of the frame being recorded: 1, or 0 and 1 while frames are captured in turn
     // (requestCapture).
     int transformMode() const                   { return m_transformMode; }
+    // The frame being recorded is the first or third of a capture in turns: the GPU transform and the HUD line mesh's
+    // GPU fill are off in it.
+    bool captureTurnOff() const                 { return m_turnOff; }
+
+    // Car environment cube (d3d9_envcache.cpp): while notes is set, draws append the buffers they read to it.
+    void setEnvNotes(std::vector<EnvNote>* notes)   { m_envNotes = notes; }
+    // The frame being recorded (begun now when none is), null when it is full.
+    render::Frame* recordingFrame(WinApplication* app, x86::CPU& cpu)
+    {
+        render::Frame* f = frame(app, cpu);
+        return m_frameFull ? nullptr : f;
+    }
+    // A new scene of the frame for a target (null when the frame is full); the next draw of the device opens its own.
+    render::Scene* envScene(const render::Target& target, uint16_t width, uint16_t height)
+    {
+        m_sceneOpen = false;
+        render::Scene* s = scene(target, width, height);
+        m_sceneOpen = false;
+        return s;
+    }
+    uint16_t envViewport(render::Frame& f, const render::Viewport& viewport) { return viewportIndex(f, viewport); }
 
     // Event queries: the frame an Issue(END) belongs to, and whether that frame has been submitted (game thread).
     uint32_t issueFrame() const                 { return m_frame ? m_frame->index : m_submitted; }
@@ -1279,7 +1338,7 @@ private:
     // Records the state and constants changed while no frame was recorded, ahead of a draw.
     void recordDirty();
     void recordView(uint32_t slot);
-    // A new frame: its captures (requestCapture) and gpu_transform.
+    // A new frame: its captures (requestCapture) and GPU transform.
     void beginCapture();
     void submit();
     HRESULT draw(WinApplication* app, x86::CPU& cpu, DWORD type, UINT primitives, const void* vertices,
@@ -1340,11 +1399,12 @@ private:
     float                   m_views[ViewSlots][render::ViewRegisters * 4] = {};
     bool                    m_viewValid[ViewSlots] = {};
     uint32_t                m_viewFrame[ViewSlots] = {};    // frame the slot was last recorded in
-    int                     m_transformSetting = -1;    // gpu_transform
     int                     m_transformMode = 0;
-    // Frames still to capture (requestCapture), their name and the capture's gpu_transform order.
+    std::vector<EnvNote>*   m_envNotes = nullptr;
+    // Frames still to capture (requestCapture), their name and the capture's GPU transform order.
     uint32_t                m_captureFrames = 0, m_captureIndex = 0;
     bool                    m_captureTurns = false;
+    bool                    m_turnOff = false;      // the frame is the first or third of a capture in turns
     char                    m_captureName[40] = {};
 #if NFSC_RENDER_CHECK
     // The float banks as the reference writes leave them, and the registers written since the last draw.

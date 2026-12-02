@@ -1,6 +1,6 @@
 // Native ports of the display call's hot game functions. Each keeps the guest stack frame, the arguments and the
 // thiscall object of every call, the memory it writes and the callee-saved registers as the translated code does;
-// display_ports=0 runs the translated DrawAScenery instead, scenery_native (scenery.cpp) picks the other two.
+// scenery_native (scenery.cpp) picks the other two.
 
 #include "scenery.h"
 
@@ -11,8 +11,7 @@
 namespace nfsc
 {
 
-// Translated bodies of the overridden guest functions, and the guest functions the ports call.
-void sub_79fa60_guest(win32::WinApplication* app, x86::CPU& cpu);
+// The guest functions the ports call.
 namespace native
 {
 void sub_559bd0(win32::WinApplication* app, x86::CPU& cpu);
@@ -36,15 +35,6 @@ void sub_46efb0(win32::WinApplication* app, x86::CPU& cpu);
 
 namespace
 {
-
-int s_native = -1;
-
-bool useNative()
-{
-    if (s_native < 0)
-        s_native = pf::Config::getBool("display_ports", true) ? 1 : 0;
-    return s_native != 0;
-}
 
 // Guest stack of a port: pushes and calls as the translated code makes them.
 struct GuestStack
@@ -196,11 +186,6 @@ namespace scenery
 // against the cull info's view and level of detail and appends its model to the cull info's draw list.
 void drawAScenery(win32::WinApplication* app, x86::CPU& cpu)
 {
-    if (!useNative())
-    {
-        sub_79fa60_guest(app, cpu);
-        return;
-    }
     const x86::reg32 esp0 = cpu.esp;
     const x86::reg32 header = cpu.ecx;
     const x86::reg32 index = rc::ld32(esp0 + 4);

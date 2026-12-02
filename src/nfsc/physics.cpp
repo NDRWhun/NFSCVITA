@@ -1,6 +1,5 @@
 // Native replacements of the car physics step (suspension and tire forces): the same double-precision steps and
 // float stores as the translated x87 code, leaf callees inlined, other callees called as guest code.
-// physics_native=0 runs the translated bodies instead.
 
 #include "physics.h"
 #include "shadow.h"
@@ -27,15 +26,6 @@ void sub_87eb42(win32::WinApplication* app, x86::CPU& cpu);
 
 namespace
 {
-
-int s_native = -1;
-
-bool useNative()
-{
-    if (s_native < 0)
-        s_native = pf::Config::getBool("physics_native", true) ? 1 : 0;
-    return s_native != 0;
-}
 
 double ld(x86::reg32 address)
 {
@@ -506,11 +496,6 @@ void sub_6fca30(win32::WinApplication* app, x86::CPU& cpu)
         };
         shadowCall("SuspensionSimple::DoWheelForces 0x6fca30", app, cpu, &sub_6fca30_guest, &sub_6fca30, regions,
                    repeatable, &surfaces);
-        return;
-    }
-    if (!useNative())
-    {
-        sub_6fca30_guest(app, cpu);
         return;
     }
     const x86::reg32 entry = cpu.esp;

@@ -164,6 +164,8 @@ public:
     void release(render::DepthStorage* depth);
     void release(render::BufferStorage* buffer);
     MemoryCounts memoryCounts() const;
+    // Display thread (gxm_list_handoff): a display call begins (true) or ends (false).
+    void displayCall(bool running);
 
     // Render thread. Back buffer scenes go to the display surface when the frame's back buffer has the display
     // size, or when stretchDirect (the back buffer fills the display, no gamma) and none of them uses depth;
@@ -316,7 +318,7 @@ private:
             depth = d;
         }
     };
-    // A texture descriptor with a sampler's modes, kept for the frame being recorded (setting gxm_fast).
+    // A texture descriptor with a sampler's modes, kept for the frame being recorded.
     struct CachedTexture
     {
         const render::TextureStorage*   texture;
@@ -328,7 +330,7 @@ private:
     {
         TextureCacheSize = 128
     };
-    // gxm_fast counts of a recorder: precomputed states built and kept, and with shadow_gxm the comparisons.
+    // Fast draw counts of a recorder: precomputed states built and kept, and with shadow_gxm the comparisons.
     struct FastStats
     {
         uint64_t    vertexBuilt = 0, vertexKept = 0, fragmentBuilt = 0, fragmentKept = 0;
@@ -361,6 +363,7 @@ private:
         bool                    raised = false; // render thread: set to ListWorkerPriority for the current wait
         const char*             perfName = nullptr;
         std::atomic<uint32_t>   ranges{0};      // ranges recorded in the current frame
+        bool                    handoff = false;    // gxm_list_handoff: claims only while the display thread is off
     };
     // A range of a scene's draws recorded into one command list.
     struct Job
@@ -394,7 +397,7 @@ private:
     SceGxmTexture samplerTexture(const render::DrawState& s, uint32_t i) const;
     void upload(void* buffer, const render::UniformField* fields, uint8_t count,
                 const std::vector<const SceGxmProgramParameter*>& parameters, const float* constants);
-    // gxm_fast: the descriptor from the recorder's cache, the block through the program's copies.
+    // The descriptor from the recorder's cache, the block through the program's copies.
     SceGxmTexture cachedTexture(Recorder& recorder, const render::DrawState& s, uint32_t i);
     void uploadBlock(Recorder& recorder, void* buffer, uint32_t bytes, const UniformLayout& layout,
                      const render::UniformField* fields, uint8_t count,
@@ -403,7 +406,7 @@ private:
                                        const std::vector<const SceGxmProgramParameter*>& parameters, uint32_t bytes);
     void beginRecording(Recorder& recorder);
     void logFastStats();
-    // Command lists (setting gxm_lists): workers on the render core, core 3 and core 2 record the frame's scenes in
+    // Command lists: workers on the render core, core 3 and core 2 record the frame's scenes in
     // ranges; the immediate context executes the lists in order.
     void initLists();
     void shutdownLists();
@@ -416,6 +419,12 @@ private:
     bool recordLists(const render::Frame& frame);
     void runJobs(Worker& worker);
     perf::ListWait waitJobs(uint32_t count);
+    // gxm_list_handoff: the display thread runs a call outside its GPU waits (true) or not; helpers waiting for it
+    // to stop are woken when it does.
+    void setDisplayRuns(bool runs);
+    bool displayWaits();
+    // A hand-off helper, before a claim: returns once the display thread does not run or no range is left.
+    void waitDisplayOff();
     bool recordJob(Worker& worker, const render::Frame& frame, const Job& job);
 
     SceGxmContext*          m_context = nullptr;
@@ -430,8 +439,6 @@ private:
     uint16_t*               m_sequence = nullptr;       // 0..65535
     SceUID                  m_arenaUid = -1;
     Texture*                m_black = nullptr;          // read by samplers without a texture
-    bool                    m_tiledTargets = true;      // setting tiled_targets (0: 2D targets of one level linear)
-    bool                    m_cubeLayout = true;        // setting cube_layout (0: cube faces packed, the old layout)
 
     VertexProgram           m_vertexPrograms[render::VpCount];
     FragmentProgram         m_fragmentPrograms[render::FpCount][Variants];
@@ -441,8 +448,7 @@ private:
     std::vector<SceUID>                                    m_targetBlocks;
 
     // Render thread (and workers, read only while they record).
-    std::atomic<bool>           m_precomputed{true};    // precomputed states and draws (setting gxm_precomputed)
-    bool                        m_fast = false;         // setting gxm_fast
+    std::atomic<bool>           m_precomputed{true};    // precomputed states and draws (off after a failure)
     bool                        m_shadowFast = false;   // setting shadow_gxm
     uint32_t                    m_fastFrames = 0;
     Recorder                    m_main;                 // the immediate context
@@ -472,6 +478,14 @@ private:
     std::atomic<uint32_t>       m_doneJobs{0};
     std::atomic<int>            m_waiting{0};           // 1: the render thread waits on m_jobsDone
     std::atomic<bool>           m_stop{false};
+    bool                        m_raise = true;         // gxm_list_raise: a lowered helper is raised while waited for
+    // gxm_list_handoff: the core-2 helper keeps one priority above the display thread and claims ranges only while
+    // the display thread is blocked (between its calls, and in a call while it waits for the GPU or a frame slot).
+    bool                        m_handoff = false;
+    std::atomic<int>            m_displayThread{0};     // the thread that runs display calls
+    std::atomic<bool>           m_displayRuns{false};
+    std::atomic<int>            m_offWaiting{0};        // 1: a helper waits on m_displayOff
+    Semaphore*                  m_displayOff = nullptr;
 };
 
 }}

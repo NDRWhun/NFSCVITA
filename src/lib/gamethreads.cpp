@@ -21,13 +21,11 @@ void configureGameThreads()
     // EA thread class start: entry at +0x10, parameter at +0x14 of the thread state.
     setStartThunk(0x008daf40, 0x10, 0x14);
     setThreadRole(MixerEntry, pf::cores::Mixer, "mixer");
-    // The mixer runs guest code without the execution lock, in parallel with the game thread, unless mixer_parallel=0.
-    if (pf::Config::getBool("mixer_parallel", true))
-        setLockFree(MixerEntry);
+    // The mixer runs guest code without the execution lock, in parallel with the game thread.
+    setLockFree(MixerEntry);
     setThreadRole(TickEntry, pf::cores::Helper, "tick");
-    // The tick thread runs without the execution lock unless tick_parallel=0.
-    if (pf::Config::getBool("tick_parallel", true))
-        setLockFree(TickEntry);
+    // The tick thread runs without the execution lock.
+    setLockFree(TickEntry);
 }
 
 }}
