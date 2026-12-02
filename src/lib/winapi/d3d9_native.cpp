@@ -3,6 +3,7 @@
 
 #include <winapi/d3d9_native.h>
 #include <platform/config.h>
+#include <platform/layers.h>
 #include <platform/log.h>
 #include <algorithm>
 #include <cstring>
@@ -127,21 +128,21 @@ void Run::applyState(const PassState& s)
     switch (s.target)
     {
     case TargetRender:
-        if (s.type < MaxRenderStates)
+        if (s.type < MaxRenderStates && m_state.renderStates[s.type] != v)
         {
             m_state.renderStates[s.type] = v;
             touch(s.type);
         }
         break;
     case TargetStage:
-        if (s.index < MaxStages && s.type < D3DTSS_COUNT)
+        if (s.index < MaxStages && s.type < D3DTSS_COUNT && m_state.stageStates[s.index][s.type] != v)
         {
             m_state.stageStates[s.index][s.type] = v;
             touch(StageWords + s.index * D3DTSS_COUNT + s.type);
         }
         break;
     case TargetSampler:
-        if (s.index < MaxSamplerStages && s.type < MaxSamplerStates)
+        if (s.index < MaxSamplerStages && s.type < MaxSamplerStates && m_state.samplerStates[s.index][s.type] != v)
         {
             m_state.samplerStates[s.index][s.type] = v;
             touch(SamplerWords + s.index * MaxSamplerStates + s.type);
@@ -170,12 +171,26 @@ bool Run::held(const PassConstant& c) const
     return true;
 }
 
+void Run::checkHeld() const
+{
+    for (const PassConstant& c : m_pass->constants)
+    {
+        if (!c.stamp || c.written != *c.version || !held(c))
+            continue;
+        float scratch[4 * 256];
+        const float* values = nativeRegisters(c, scratch);
+        const float* bank = (c.pixel ? m_pixel : m_vertex) + 4 * c.first;
+        sameChecked(sameWords(bank, values, 4 * c.count), true, c.pixel, c.first, c.count);
+    }
+}
+
 // As the effect layer's upload: skipped while the parameter is unchanged and the registers still hold it.
 void Run::upload(PassConstant& c)
 {
     if (c.stamp && c.written == *c.version && held(c))
         return;
     c.written = *c.version;
+    pf::layers::count(pf::layers::CountRunUploads);
     const uint32_t registers = c.pixel ? Device::PixelFloatConstants : Device::VertexFloatConstants;
     if (c.first > registers || c.count > registers - c.first)
     {
@@ -183,26 +198,89 @@ void Run::upload(PassConstant& c)
         return;
     }
     float scratch[4 * 256];
-    const float* values = nativeRegisters(c, scratch);
+    c.stamp = store(c, nativeRegisters(c, scratch));
+}
+
+uint64_t Run::store(const PassConstant& c, const float* values)
+{
     float* bank = c.pixel ? m_pixel : m_vertex;
     uint64_t* stamps = (c.pixel ? m_pixelStamps : m_vertexStamps) + c.first;
     const uint64_t stamp = ++m_stamp;
     for (uint32_t i = 0; i < c.count; ++i)
         stamps[i] = stamp;
-    copyRegisters(bank + 4 * c.first, values, c.count);
-    uint32_t* dirty = m_dirty[c.pixel ? 1 : 0];
-    if (dirty[0] == dirty[1])
-    {
-        dirty[0] = c.first;
-        dirty[1] = uint32_t(c.first + c.count);
-    }
-    else
-    {
-        dirty[0] = std::min<uint32_t>(dirty[0], c.first);
-        dirty[1] = std::max<uint32_t>(dirty[1], c.first + c.count);
-    }
+    // The next compact draw sends the registers from the first to the last whose bits change.
+    float* const at = bank + 4 * c.first;
+    uint32_t changedBegin = 0, changedEnd = c.count;
+    while (changedBegin < changedEnd && sameWords(at + 4 * changedBegin, values + 4 * changedBegin, 4))
+        ++changedBegin;
+    while (changedEnd > changedBegin && sameWords(at + 4 * (changedEnd - 1), values + 4 * (changedEnd - 1), 4))
+        --changedEnd;
+    copyRegisters(at, values, c.count);
+    const auto widen = [](uint32_t* dirty, uint32_t first, uint32_t end) {
+        if (dirty[0] == dirty[1])
+        {
+            dirty[0] = first;
+            dirty[1] = end;
+        }
+        else
+        {
+            dirty[0] = std::min(dirty[0], first);
+            dirty[1] = std::max(dirty[1], end);
+        }
+    };
+    widen(m_dirty[c.pixel ? 1 : 0], c.first, uint32_t(c.first + c.count));
+    if (changedBegin < changedEnd)
+        widen(m_drawDirty[c.pixel ? 1 : 0], c.first + changedBegin, c.first + changedEnd);
     ++m_generation;
-    c.stamp = stamp;
+    return stamp;
+}
+
+bool Run::setDirect(const void* owner, x86::reg32 handle, const float* values, bool matrix)
+{
+    if (!m_direct || !m_passBegun || owner != m_pass->owner)
+        return false;
+    const std::vector<DirectParam>& list = m_pass->direct;
+    for (uint32_t i = 0; i < list.size(); ++i)
+    {
+        const DirectParam& d = list[i];
+        if (d.handle != handle)
+            continue;
+        if ((d.kind == DirectVector) == matrix)
+            return false;
+        memcpy(m_pendingValues[i], values, matrix ? 64 : 16);
+        m_pendingMask |= 1u << i;
+        m_uncommitted |= 1u << i;
+        return true;
+    }
+    return false;
+}
+
+// The registers of the direct parameters set since the last commit, as the upload takes them from the storage
+// their setters would have written.
+void Run::commitDirect()
+{
+    for (uint32_t bits = m_uncommitted; bits; bits &= bits - 1)
+    {
+        const uint32_t i = uint32_t(__builtin_ctz(bits));
+        const DirectParam& d = m_pass->direct[i];
+        float stored[16], transposed[16];
+        if (d.kind == DirectColumns)
+            transposeWords(stored, m_pendingValues[i]);
+        else
+            memcpy(stored, m_pendingValues[i], sizeof(stored));
+        for (uint8_t t = 0; t < d.targets; ++t)
+        {
+            PassConstant& c = m_pass->constants[d.constant[t]];
+            const uint32_t registers = c.pixel ? Device::PixelFloatConstants : Device::VertexFloatConstants;
+            if (c.first > registers || c.count > registers - c.first)
+                continue;
+            if (d.transpose[t])
+                transposeWords(transposed, stored);
+            store(c, d.transpose[t] ? transposed : stored);
+            c.stamp = 0;
+        }
+    }
+    m_uncommitted = 0;
 }
 
 // The banks from the device's registers when the device wrote any since they were last in step: with delta only
@@ -274,22 +352,30 @@ void Run::syncState(bool delta)
     m_stateSeen = writes;
 }
 
-void Run::begin(Device* device, Pass* pass)
+void Run::begin(Device* device, Pass* pass, bool direct, bool compactCheck)
 {
     const bool delta = deltaSync() && device == m_seen;
     if (device != m_device)
         m_synced = false;
     m_device = device;
     m_pass = pass;
+    m_direct = direct && !pass->direct.empty();
+    m_passBegun = false;
+    m_pendingMask = m_uncommitted = 0;
     syncState(delta);
     ++m_stateChanges;
     m_seen = device;
     for (uint32_t i = 0; i < MaxSamplerStages; ++i)
         m_state.textures[i] = device->stageTexture(i);
-    if (!m_emit)
+    if (m_mode == Shadow)
         m_before = m_state;
     syncRegisters(delta);
+    resetCompact();
+    m_texturesSent = false;
+    m_compactOpen = false;
 #if NFSC_RENDER_CHECK
+    m_compactCheck = m_mode == Shadow && compactCheck && device->compactCheckBegin();
+    m_keptCompact.clear();
     ++m_syncs;
     if (memcmp(static_cast<const FixedState*>(&m_state), &device->fixedState(), sizeof(FixedState)) != 0
         || memcmp(m_vertex, device->vertexConstantsF(), sizeof(m_vertex)) != 0
@@ -299,6 +385,8 @@ void Run::begin(Device* device, Pass* pass)
             pf::logInfo("render check: native run start %llu: state or registers differ from the device's",
                         static_cast<unsigned long long>(m_syncs));
     }
+#else
+    RC_USE(compactCheck);
 #endif
     m_kept.clear();
     m_keptFloats.clear();
@@ -314,11 +402,12 @@ void Run::beginPass()
             applyState(m_pass->states[op.index]);
     }
     m_applied = changes();
+    m_passBegun = true;
 }
 
 void Run::renderState(DWORD state, DWORD value)
 {
-    if (state < MaxRenderStates)
+    if (state < MaxRenderStates && m_state.renderStates[state] != value)
     {
         m_state.renderStates[state] = value;
         touch(state);
@@ -327,7 +416,7 @@ void Run::renderState(DWORD state, DWORD value)
 
 void Run::samplerState(DWORD sampler, DWORD type, DWORD value)
 {
-    if (sampler < MaxSamplerStages && type < MaxSamplerStates)
+    if (sampler < MaxSamplerStages && type < MaxSamplerStates && m_state.samplerStates[sampler][type] != value)
     {
         m_state.samplerStates[sampler][type] = value;
         touch(SamplerWords + sampler * MaxSamplerStates + type);
@@ -336,16 +425,24 @@ void Run::samplerState(DWORD sampler, DWORD type, DWORD value)
 
 void Run::commit()
 {
+    pf::layers::count(pf::layers::CountRunCommits);
+    if (m_uncommitted)
+        commitDirect();
     const uint32_t now = changes();
     if (m_applied == now)
         return;
+    pf::layers::count(pf::layers::CountRunScans);
+    pf::layers::count(pf::layers::CountRunOps, uint32_t(m_pass->commits.size()));
     const uint32_t since = m_applied;
     for (const PassOp& op : m_pass->commits)
     {
         if (*op.version <= since)
             continue;
         if (op.kind == OpConstant)
-            upload(m_pass->constants[op.index]);
+        {
+            if (!m_direct || !m_pass->directConstant[op.index])
+                upload(m_pass->constants[op.index]);
+        }
         else
             applyState(m_pass->states[op.index]);
     }
@@ -412,7 +509,7 @@ bool Run::build(DWORD type, UINT vertices, UINT startIndex, UINT count, NativeGe
                                floatBits(draw.test[1]), uint32_t(v1), uint32_t(v1 >> 32), uint32_t(v2),
                                uint32_t(v2 >> 32), 0 };
     const bool same = m_blockValid && memcmp(key, m_blockKey, sizeof(key)) == 0;
-    draw.reuse = same && m_emit && m_device->nativeConstantsKept();
+    draw.reuse = same && m_mode == Emit && m_device->nativeConstantsKept();
     blocks.source = source;
     blocks.state = &draw.state;
     blocks.test = draw.test;
@@ -421,7 +518,7 @@ bool Run::build(DWORD type, UINT vertices, UINT startIndex, UINT count, NativeGe
     if (!same)
     {
         // Production runs write new blocks straight into the frame (Device::nativeDraw).
-        if (!m_emit || !directBlocks())
+        if (m_mode != Emit || !directBlocks())
             writeBlocks(&blocks, draw.vertexFloats ? m_vertexBlock : nullptr,
                         draw.fragmentFloats ? m_fragmentBlock : nullptr);
         memcpy(m_blockKey, key, sizeof(key));
@@ -438,15 +535,102 @@ void Run::writeBlocks(const void* context, float* vertex, float* fragment)
     effectConstants(b.source, *b.state, b.test, b.volume, b.volume2, vertex, fragment);
 }
 
+bool Run::compactTextures(const render::TextureStorage** textures)
+{
+    for (uint32_t i = 0; i < render::MaxSamplers; ++i)
+        textures[i] = storageOf(m_state.textures[i]);
+    if (m_texturesSent && memcmp(textures, m_sentTextures, sizeof(m_sentTextures)) == 0)
+        return false;
+    memcpy(m_sentTextures, textures, sizeof(m_sentTextures));
+    m_texturesSent = true;
+    return true;
+}
+
+uint32_t Run::tailWords(uint16_t* ranges) const
+{
+    uint32_t words = 2 * m_drawWordCount;
+    *ranges = 0;
+    for (int pixel = 0; pixel < 2; ++pixel)
+    {
+        const uint32_t* dirty = m_drawDirty[pixel];
+        if (dirty[0] == dirty[1])
+            continue;
+        words += 1 + 4 * (dirty[1] - dirty[0]);
+        ++*ranges;
+    }
+    return words;
+}
+
+void Run::writeTail(uint32_t* out)
+{
+    const DWORD* words = reinterpret_cast<const DWORD*>(static_cast<const FixedState*>(&m_state));
+    for (uint32_t i = 0; i < m_drawWordCount; ++i, out += 2)
+    {
+        out[0] = m_drawWords[i];
+        out[1] = words[m_drawWords[i]];
+    }
+    for (int pixel = 0; pixel < 2; ++pixel)
+    {
+        const uint32_t* dirty = m_drawDirty[pixel];
+        if (dirty[0] == dirty[1])
+            continue;
+        const uint32_t count = dirty[1] - dirty[0];
+        out[0] = (pixel ? 0x80000000u : 0u) | dirty[0] << 16 | count;
+        copyRegisters(out + 1, (pixel ? m_pixel : m_vertex) + 4 * dirty[0], count);
+        out += 1 + 4 * count;
+    }
+    resetCompact();
+}
+
+void Run::resetCompact()
+{
+    for (uint32_t i = 0; i < m_drawWordCount; ++i)
+        m_drawTouched[m_drawWords[i] >> 5] = 0;
+    m_drawWordCount = 0;
+    memset(m_drawDirty, 0, sizeof(m_drawDirty));
+}
+
+void Run::flushCompact(WinApplication* app, x86::CPU& cpu)
+{
+    uint16_t ranges;
+    const uint32_t words = tailWords(&ranges);
+    if (!words)
+        return;
+    NativeGeometry none;
+    memset(&none, 0, sizeof(none));
+    uint32_t* out = m_device->compactDraw(app, cpu, none, m_pass->programs, nullptr, uint16_t(m_drawWordCount),
+                                          ranges, words, false);
+    writeTail(out);
+}
+
 bool Run::drawIndexed(WinApplication* app, x86::CPU& cpu, DWORD type, UINT vertices, UINT startIndex, UINT count)
 {
+    if (sameCheck())
+        checkHeld();
+    if (m_mode == Compact)
+    {
+        NativeGeometry geometry;
+        if (!m_device->nativeGeometry(type, vertices, startIndex, count, geometry))
+            return false;
+        const render::TextureStorage* textures[render::MaxSamplers];
+        const bool sent = compactTextures(textures);
+        uint16_t ranges;
+        const uint32_t words = tailWords(&ranges);
+        uint32_t* out = m_device->compactDraw(app, cpu, geometry, m_pass->programs, sent ? textures : nullptr,
+                                              uint16_t(m_drawWordCount), ranges, words, !m_compactOpen);
+        m_compactOpen = true;
+        writeTail(out);
+        pf::layers::count(pf::layers::CountCompactDraws);
+        return true;
+    }
     NativeGeometry geometry;
     NativeDraw draw;
     BlockInputs blocks;
     if (!build(type, vertices, startIndex, count, geometry, draw, blocks))
         return false;
-    if (m_emit)
+    if (m_mode == Emit)
     {
+        pf::layers::count(pf::layers::CountNativeDraws);
         if (directBlocks())
             m_device->nativeDraw(app, cpu, geometry, m_textures, draw, writeBlocks, &blocks);
         else
@@ -460,6 +644,28 @@ bool Run::drawIndexed(WinApplication* app, x86::CPU& cpu, DWORD type, UINT verti
     m_keptFloats.insert(m_keptFloats.end(), draw.vertexConstants, draw.vertexConstants + draw.vertexFloats);
     kept.fragment = uint32_t(m_keptFloats.size());
     m_keptFloats.insert(m_keptFloats.end(), draw.fragmentConstants, draw.fragmentConstants + draw.fragmentFloats);
+    kept.compact = kept.compactWords = 0;
+    kept.states = kept.ranges = 0;
+    kept.textures = false;
+#if NFSC_RENDER_CHECK
+    if (m_compactCheck)
+    {
+        const render::TextureStorage* textures[render::MaxSamplers];
+        kept.textures = compactTextures(textures);
+        kept.states = uint16_t(m_drawWordCount);
+        const uint32_t words = tailWords(&kept.ranges);
+        kept.compact = uint32_t(m_keptCompact.size());
+        kept.compactWords = (kept.textures ? CompactTextureWords : 0) + words;
+        m_keptCompact.resize(m_keptCompact.size() + kept.compactWords);
+        uint32_t* out = m_keptCompact.data() + kept.compact;
+        if (kept.textures)
+        {
+            memcpy(out, textures, sizeof(textures));
+            out += CompactTextureWords;
+        }
+        writeTail(out);
+    }
+#endif
     m_kept.push_back(kept);
     return true;
 }
@@ -481,6 +687,23 @@ bool Run::touchLogged()
 
 void Run::end(WinApplication* app, x86::CPU& cpu)
 {
+    if (m_compactOpen)
+    {
+        // The render thread's mirror as the run's, then its state words as before the run; the device writes
+        // below bring both up to date.
+        flushCompact(app, cpu);
+        m_device->compactEnd();
+        m_compactOpen = false;
+    }
+    // The direct parameters get their last values, as their setters would have stored them.
+    for (uint32_t bits = m_pendingMask; bits; bits &= bits - 1)
+    {
+        const uint32_t i = uint32_t(__builtin_ctz(bits));
+        setParameter(m_pass->owner, m_pass->direct[i].handle, m_pendingValues[i],
+                     m_pass->direct[i].kind != DirectVector);
+    }
+    // Values set after the last commit reach the parameters only, as they would through the effect.
+    m_pendingMask = m_uncommitted = 0;
     DeviceWrites writes{ m_device, app, cpu };
     // Every word that is not touched still equals the device's.
     if (deltaSync() && touchLogged())
@@ -585,15 +808,53 @@ bool Run::drawsFor(uint32_t serial)
         const uint32_t last = m_device->lastDrawIndex();
         for (uint32_t k = 0; k < made; ++k)
         {
-            NativeDraw draw = m_kept[k].draw;
-            draw.vertexConstants = m_keptFloats.data() + m_kept[k].vertex;
-            draw.fragmentConstants = m_keptFloats.data() + m_kept[k].fragment;
-            m_device->recordNativeCheck(last - (made - 1 - k), m_kept[k].geometry, draw);
+            const Kept& kept = m_kept[k];
+            NativeDraw draw = kept.draw;
+            draw.vertexConstants = m_keptFloats.data() + kept.vertex;
+            draw.fragmentConstants = m_keptFloats.data() + kept.fragment;
+            const uint32_t index = last - (made - 1 - k);
+            if (!m_compactCheck)
+            {
+                m_device->recordNativeCheck(index, kept.geometry, draw);
+                continue;
+            }
+            const uint32_t* words = m_keptCompact.data() + kept.compact;
+            const uint32_t textureWords = kept.textures ? CompactTextureWords : 0;
+            const render::TextureStorage* const* textures =
+                kept.textures ? reinterpret_cast<const render::TextureStorage* const*>(words) : nullptr;
+            uint32_t* out = m_device->compactCheck(index, kept.geometry, m_pass->programs, textures, kept.states,
+                                                   kept.ranges, kept.compactWords - textureWords);
+            if (out)
+                memcpy(out, words + textureWords, 4 * (kept.compactWords - textureWords));
         }
+    }
+    else if (m_compactCheck)
+    {
+        m_compactCheck = false;
+        m_device->compactCheckEnd(m_pass, false);
     }
     m_kept.clear();
     m_keptFloats.clear();
+    m_keptCompact.clear();
     return matched;
+}
+
+void Run::compactCheckEnd(bool valid)
+{
+    if (!m_compactCheck)
+        return;
+    m_compactCheck = false;
+    uint16_t ranges;
+    const uint32_t words = tailWords(&ranges);
+    if (valid && words)
+    {
+        NativeGeometry none;
+        memset(&none, 0, sizeof(none));
+        if (uint32_t* out = m_device->compactCheck(NoDraw, none, m_pass->programs, nullptr,
+                                                   uint16_t(m_drawWordCount), ranges, words))
+            writeTail(out);
+    }
+    m_device->compactCheckEnd(m_pass, valid);
 }
 
 uint32_t Run::checkEnd(bool report)
@@ -643,17 +904,42 @@ uint32_t Run::checkEnd(bool report)
         if (expected != m_device->stageTexture(sampler))
             mismatch("texture", sampler, 0, uintptr_t(expected), uintptr_t(m_device->stageTexture(sampler)));
     }
+    // The direct parameters' last values, as their setters store them, against what the translated setters stored.
+    for (uint32_t bits = m_pendingMask; bits; bits &= bits - 1)
+    {
+        const uint32_t i = uint32_t(__builtin_ctz(bits));
+        const DirectParam& d = m_pass->direct[i];
+        float stored[16];
+        if (d.kind == DirectColumns)
+            transposeWords(stored, m_pendingValues[i]);
+        else
+            memcpy(stored, m_pendingValues[i], sizeof(stored));
+        const uint32_t words = d.kind == DirectVector ? 4 : 16;
+        if (!sameWords(stored, d.storage, words))
+            mismatch("direct parameter", i, d.handle, floatBits(stored[0]), 0);
+    }
+    m_pendingMask = m_uncommitted = 0;
+    // A register that differs, all four components of both.
+    auto registerMismatch = [&differ, report](const char* what, uint32_t index, const float* native,
+                                              const float* translated) {
+        if (report && differ < 4)
+            pf::logInfo("render check: effect end: %s %u native %08x %08x %08x %08x translated %08x %08x %08x %08x",
+                        what, index, floatBits(native[0]), floatBits(native[1]), floatBits(native[2]),
+                        floatBits(native[3]), floatBits(translated[0]), floatBits(translated[1]),
+                        floatBits(translated[2]), floatBits(translated[3]));
+        ++differ;
+    };
     const float* vertex = m_device->vertexConstantsF();
     const float* pixel = m_device->pixelConstantsF();
     for (uint32_t r = 0; r < Device::VertexFloatConstants; ++r)
     {
         if (!sameWords(m_vertex + 4 * r, vertex + 4 * r, 4))
-            mismatch("vertex register", r, 0, floatBits(m_vertex[4 * r]), floatBits(vertex[4 * r]));
+            registerMismatch("vertex register", r, m_vertex + 4 * r, vertex + 4 * r);
     }
     for (uint32_t r = 0; r < Device::PixelFloatConstants; ++r)
     {
         if (!sameWords(m_pixel + 4 * r, pixel + 4 * r, 4))
-            mismatch("pixel register", r, 0, floatBits(m_pixel[4 * r]), floatBits(pixel[4 * r]));
+            registerMismatch("pixel register", r, m_pixel + 4 * r, pixel + 4 * r);
     }
     return differ;
 }

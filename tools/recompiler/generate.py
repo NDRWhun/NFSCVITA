@@ -78,6 +78,9 @@ NATIVE_OVERRIDES = [
     0x87f970,   # VP6 movie frame decode (native decoder, src/nfsc/vp6.cpp)
     0x57dff0,   # movie frame YUV to RGB conversion into a locked texture (format 1 native)
     0x725c80,   # texture creation from a texture pack entry (button glyphs replace key textures, src/nfsc/prompts.cpp)
+    0x7d0060,   # LoadedRideInfo::LoadedRideInfo (front-end cars while the front end loads, src/nfsc/fecar.cpp)
+    0x7e55e0,   # CarRenderInfo::CarRenderInfo (front-end LOD range while the front end loads, src/nfsc/fecar.cpp)
+    0x7d5500,   # CarRenderInfo::RefreshParts (front-end parts while the front end loads, src/nfsc/fecar.cpp)
     0x5786b0,   # label hash mapping before string lookups (pad wording for PC wording)
     0x8583a0,   # main menu screen constructor (hides the keyboard-only quit hint)
     0x8d3750,   # memcpy of the movie and audio libraries (movie planes into the renderables)
@@ -224,6 +227,7 @@ NATIVE_OVERRIDES = [
     0x55bf70,   # eModel::UnInit
     0x79f150,   # scenery hierarchy helper (LoaderScenery, ForceSectionToUnload, FindSceneryHeirarchyByName)
     0x750e30,   # AcidEffect::~AcidEffect
+    0x75aa10,   # EmitterSystem::Render (under the effects lock with effect_lock)
     0x55bb60,   # eStreamPackLoader::UnloadStreamingEntry
     0x45d830,   # CAnimScene::UnBindToGame
     0x699d20,   # EnableBarrierSceneryGroup
@@ -249,6 +253,7 @@ NATIVE_OVERRIDES = [
     0x725b40,   # deferred Direct3D object releases (at the display overlap's barrier while a call runs)
     0x726090,   # deferred Direct3D object releases of the frame end
     0x5bb510,   # FEManager::Update (display_overlap=4 starts the display call after MainLoop's call)
+    0x5f9e40,   # FEngine::Render (waits for MainLoop's FEManager::Update with display_frontend)
     0x521fe0,   # EAXSound::Update (src/nfsc/audioupdate.cpp: on the audio thread with audio_parallel)
     0x521860,   # EAXAemsManager::Update (on the game thread when the audio thread reaches it)
     0x8cf74b,   # Csis::System::Lock, the audio System lock (counted for perf_log)
@@ -256,6 +261,9 @@ NATIVE_OVERRIDES = [
     0x79fdb0,   # ScenerySectionHeader::TreeCull (src/nfsc/displayports.cpp)
     0x559bd0,   # eView::GetVisibleState (shadow_scenery records its calls)
     0x7472d0,   # light context set-up of StuffScenery (shadow_scenery records its calls)
+    0x742df0,   # HUD line mesh renderer's draw (src/nfsc/hudports.cpp)
+    0x5f7000,   # FEngine::RenderGroup (src/nfsc/hudwalk.cpp)
+    0x5f2860,   # FEngine::RenderObject
     0x72eba0,   # 3D frame (src/nfsc/framephases.cpp: timed per frame with perf_log)
     0x72e0f0,   # road reflection pass
     0x72e460,   # car environment map face
@@ -272,6 +280,7 @@ NATIVE_OVERRIDES = [
     0x69ede0,   # LZDecompress
     0x6b5d30,   # StartQueuedFileReading
     0x699320,   # one chunk's load
+    0x76ada0,   # one 60 Hz sim step's start (counted per frame with perf_log)
     0x55c240,   # InternalLoaderSolidHeaderChunks (timed with perf_log)
     0x55eed0,   # InternalLoaderSolidChunks
     0x55dc20,   # NotifySolidLoader
@@ -299,6 +308,42 @@ NATIVE_OVERRIDES = [
     0x817090,   # WWorldPos::Update
     0x431700,   # AIVehiclePid::OnSteering
     0x5fcdc0,   # FEPackage::UpdateObject with its groups, tracks and interpolation (src/nfsc/feng.cpp)
+    0x86b296,   # import thunk of D3DXMatrixMultiply (src/nfsc/d3dxdirect.cpp: called directly with d3dx_direct)
+    0x86b29c,   # import thunk of D3DXVec4Transform
+    0x86b2a2,   # import thunk of D3DXVec3Transform
+    0x70e040,   # matrix product wrapper around D3DXMatrixMultiply
+    0x70e060,   # vector transform wrapper around D3DXVec4Transform
+    0x70e080,   # vector transform wrapper around D3DXVec3Transform
+    0x46efb0,   # matrix product with the operands swapped (calls 0x70e040)
+    0x46efd0,   # jump to 0x70e060
+    0x46efe0,   # jump to 0x70e080
+    0x46dc30,   # bSin(unsigned short) (src/nfsc/vehrender.cpp: vehleaf_native)
+    0x46dfd0,   # bATan(float, float)
+    0x6063e0,   # VU0_Atan2
+    0x401fb0,   # clamped ramp (x - low) / (high - low)
+    0x70e290,   # rotation matrix about z of a 16-bit angle
+    0x70e3a0,   # matrix rotated about x by a 16-bit angle
+    0x70e460,   # matrix rotated about z by a 16-bit angle
+    0x462b60,   # Attrib layout entry data
+    0x462dc0,   # Attrib hash table slot of a key
+    0x4633d0,   # Attrib collection lookup through the parents
+    0x463480,   # Attrib::Collection::GetData
+    0x463a80,   # Attrib::Instance::GetAttributePointer
+    0x7c03c0,   # CarRenderConn::UpdateParts (src/nfsc/vehrender.cpp: timed with serial_detail)
+    0x7af0f0,   # CarRenderConn::BuildRenderMatrix
+    0x7c01f0,   # CarRenderConn::UpdateSteering
+    0x7c1090,   # CarRenderConn::UpdateTires
+    0x7aed00,   # TireState::UpdateWorld
+    0x7c00b0,   # TireState::DoFX
+    0x7bfe60,   # TireState::DoSkids
+    0x7c0480,   # CarRenderConn::UpdateRoadNoise
+    0x7c0c80,   # CarRenderConn::UpdateBodyAnimation
+    0x7c0730,   # CarRenderConn::UpdateEngineAnimation
+    0x7c1b10,   # CarRenderConn::UpdateRenderMatrix
+    0x7d5df0,   # CarRenderConn::UpdateEffects
+    0x755dd0,   # AcidEffect::Update
+    0x747860,   # particle world hit of a spawned particle (WCollisionMgr::CheckHitWorld)
+    0x490a00,   # UpdateCameraMovers
 ]
 
 # Busy-wait loops: the generated code releases the execution lock there so other guest threads can run.

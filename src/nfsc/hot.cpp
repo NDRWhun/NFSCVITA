@@ -59,6 +59,64 @@ bool parityFlag(x86::reg32 value)
     return !x86::parity8(x86::reg8(value));
 }
 
+// The CRC-32 of 0x46cad0 eight bytes per step (crc_fast=1): the guest's table (most significant bit first,
+// polynomial 0x04c11db7) and the seven tables of one to seven more zero bytes after it. Built once from the guest
+// table, used only when that table is the one the polynomial gives; the same values as one byte per step.
+struct CrcTables
+{
+    static constexpr x86::reg32 Guest = 0x9c6268;
+    uint32_t t[8][256];
+    bool valid;
+
+    CrcTables() : valid(true)
+    {
+        for (uint32_t i = 0; i < 256; ++i)
+        {
+            uint32_t c = i << 24;
+            for (int k = 0; k < 8; ++k)
+                c = (c & 0x80000000u) ? (c << 1) ^ 0x04c11db7u : c << 1;
+            t[0][i] = rc::ld32(Guest + 4 * i);
+            valid = valid && t[0][i] == c;
+        }
+        for (int k = 1; k < 8; ++k)
+            for (uint32_t i = 0; i < 256; ++i)
+                t[k][i] = (t[k - 1][i] << 8) ^ t[0][t[k - 1][i] >> 24];
+    }
+};
+
+bool crcFast()
+{
+    static const bool s_fast = pf::Config::getBool("crc_fast", true);
+    return s_fast;
+}
+
+// The byte loop of 0x46cad0 over length bytes at p from crc, eight bytes per step where the tables allow.
+x86::reg32 crcBytes(const x86::reg8* p, x86::sreg32 length, x86::reg32 crc, x86::reg32 table)
+{
+    x86::sreg32 i = 0;
+    if (crcFast())
+    {
+        static const CrcTables s_tables;
+        if (s_tables.valid)
+        {
+            const auto& t = s_tables.t;
+            for (; i + 8 <= length; i += 8)
+            {
+                const uint8_t* b = p + i;
+                const uint32_t c = crc ^ (uint32_t(b[0]) << 24 | uint32_t(b[1]) << 16 | uint32_t(b[2]) << 8 | b[3]);
+                crc = t[7][c >> 24] ^ t[6][c >> 16 & 0xff] ^ t[5][c >> 8 & 0xff] ^ t[4][c & 0xff] ^ t[3][b[4]]
+                    ^ t[2][b[5]] ^ t[1][b[6]] ^ t[0][b[7]];
+            }
+            for (; i < length; ++i)
+                crc = t[0][(crc >> 24 ^ p[i]) & 0xff] ^ crc << 8;
+            return crc;
+        }
+    }
+    for (; i < length; ++i)
+        crc = rc::ld32(table + 4 * ((crc >> 24 ^ p[i]) & 0xff)) ^ crc << 8;
+    return crc;
+}
+
 // rep movsd then rep movsb of count bytes, forward: memmove unless the destination starts inside the source.
 void copyForward(x86::reg32 to, x86::reg32 from, x86::reg32 count)
 {
@@ -517,9 +575,7 @@ void sub_46cad0(win32::WinApplication* app, x86::CPU& cpu)
         cpu.flags.pf = parityFlag(x86::reg32(length));
         return;
     }
-    const x86::reg8* p = rc::host(data);
-    for (x86::sreg32 i = 0; i < length; ++i)
-        crc = rc::ld32(Table + 4 * ((crc >> 24 ^ p[i]) & 0xff)) ^ crc << 8;
+    crc = crcBytes(rc::host(data), length, crc, Table);
     x86::reg32 index = 0;
     for (x86::sreg32 n = length; n > 0; n >>= 8)
     {

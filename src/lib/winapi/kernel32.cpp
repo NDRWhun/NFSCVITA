@@ -1074,7 +1074,11 @@ void InitializeCriticalSection(WinApplication* app, x86::CPU& cpu,
 {
     RC_USE(app);
     RC_USE(cpu);
-    *lpCriticalSection = new win32::Mutex("");
+    // Named after the section's guest address, for the hang watchdog's list of held locks.
+    char name[32];
+    snprintf(name, sizeof(name), "cs 0x%08x",
+             unsigned(reinterpret_cast<const x86::reg8*>(lpCriticalSection) - win32::g_guestBase));
+    *lpCriticalSection = new win32::Mutex(name);
     app->allocateResource(*lpCriticalSection);
 }
 

@@ -1,6 +1,12 @@
 // World at low detail (lowlod, vs_1_1). Registers: WorldViewProj c0-c3, cvVertexPowerBrightness c4,
 // cvTextureOffset c5. The vertex colour raised to the power c4.x (as lit computes it) and scaled by c4.y; alpha as
-// given; the texture coordinate plus the offset.
+// given; the texture coordinate plus the offset. GPU: c0-c3 hold the world matrix (clip position: transform.h).
+
+#ifdef GPU
+#include "transform.h"
+#else
+#define BLOCK
+#endif
 
 // The lit instruction's z: x > 0 and y > 0 ? y^w (w clamped to +-127.9961) : 0.
 float litZ(float x, float y, float w)
@@ -18,13 +24,18 @@ void main(
     float4 aPosition,
     float4 aColor,
     float2 aTex0,
-    uniform float4 uC[6],
+    uniform float4 uC[6] BLOCK,
     float4 out vPosition : POSITION,
     float4 out vColor : COLOR0,
     float2 out vTex0 : TEXCOORD0)
 {
     float4 color = aColor.zyxw;
+#ifdef GPU
+    float4 gw[4] = { uC[0], uC[1], uC[2], uC[3] };
+    vPosition = gtClip(aPosition, gw);
+#else
     vPosition = float4(dot(aPosition, uC[0]), dot(aPosition, uC[1]), dot(aPosition, uC[2]), dot(aPosition, uC[3]));
+#endif
     float power = uC[4].x;
     float3 raised = float3(litZ(color.x, color.x, power), litZ(color.y, color.y, power),
                            litZ(color.z, color.z, power));

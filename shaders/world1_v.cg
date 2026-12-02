@@ -2,7 +2,14 @@
 // c0-c3, cmHeadlight1WVP c4-c7, cvFogValue c8, cfFogEnable c9, cvVertexPowerBrightness c10, cvTextureOffset c11
 // (OFFSET). Outputs: the vertex colour raised to c10.x and scaled by c10.y, the fog (uFog: colour, enable) as COLOR1
 // = (fog colour * (1 - factor), factor), the texture coordinate, the headlight's projective coordinate and the clip
-// map coordinate (headlight w * 0.005 + 0.5, 0).
+// map coordinate (headlight w * 0.005 + 0.5, 0). GPU: c0-c3 hold the world matrix; the clip position and the
+// headlight coordinate come from it (transform.h).
+
+#ifdef GPU
+#include "transform.h"
+#else
+#define BLOCK
+#endif
 
 // The lit instruction's z: x > 0 and y > 0 ? y^w (w clamped to +-127.9961) : 0.
 float litZ(float x, float y, float w)
@@ -26,8 +33,8 @@ void main(
     float4 aPosition,
     float4 aColor,
     float2 aTex0,
-    uniform float4 uC[REGISTERS],
-    uniform float4 uFog,
+    uniform float4 uC[REGISTERS] BLOCK,
+    uniform float4 uFog BLOCK,
     float4 out vPosition : POSITION,
     float4 out vColor : COLOR0,
     float4 out vColor1 : COLOR1,
@@ -36,8 +43,14 @@ void main(
     float2 out vTex2 : TEXCOORD2)
 {
     float4 color = aColor.zyxw;
+#ifdef GPU
+    float4 gw[4] = { uC[0], uC[1], uC[2], uC[3] };
+    vPosition = gtClip(aPosition, gw);
+    float z = vPosition.z;
+#else
     float z = dot(aPosition, uC[2]);
     vPosition = float4(dot(aPosition, uC[0]), dot(aPosition, uC[1]), z, dot(aPosition, uC[3]));
+#endif
     float power = uC[10].x;
     float3 raised = float3(litZ(color.x, color.x, power), litZ(color.y, color.y, power),
                            litZ(color.z, color.z, power));
@@ -45,12 +58,21 @@ void main(
     float g = 1.0 - saturate((uC[8].x - z) * uC[8].y);
     float haze = saturate((litZ(g, g, uC[8].w) * uC[8].z) * uC[9].x) * uFog.w;
     vColor1 = float4(uFog.rgb * haze, 1.0 - haze);
+#ifdef GPU
+    float4 headlight = gtHeadlight(aPosition, gw);
+    float w = headlight.w;
+#else
     float w = dot(aPosition, uC[7]);
+#endif
 #ifdef OFFSET
     vTex0 = aTex0 + uC[11].xy;
 #else
     vTex0 = aTex0;
 #endif
+#ifdef GPU
+    vTex1 = float3(headlight.xy, w);
+#else
     vTex1 = float3(dot(aPosition, uC[4]), dot(aPosition, uC[5]), w);
+#endif
     vTex2 = float2(w * 0.00499999989 + 0.5, 0.0);
 }

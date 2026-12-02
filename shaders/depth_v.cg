@@ -1,16 +1,23 @@
 // Scene depth pass (WORLDDEPTH, vs_1_1). WORLD (world): position by WorldViewProj (c0-c3) and the texture
 // coordinate; SKINNED (skinned): camBlendMatrices c0-c63, WorldViewProj c64-c67, the position skinned by three bones
-// (blended in the order y, x, z). Both pass the clip z and w.
+// (blended in the order y, x, z). Both pass the clip z and w. GPU: WorldViewProj's registers hold the world matrix
+// (clip position: transform.h).
+
+#ifdef GPU
+#include "transform.h"
+#else
+#define BLOCK
+#endif
 
 void main(
     float4 aPosition,
 #ifdef SKINNED
     float3 aWeight,
     float3 aIndex,
-    uniform float4 uC[68],
+    uniform float4 uC[68] BLOCK,
 #else
     float2 aTex0,
-    uniform float4 uC[4],
+    uniform float4 uC[4] BLOCK,
     float2 out vTex0 : TEXCOORD0,
 #endif
     float2 out vTex1 : TEXCOORD1,
@@ -27,9 +34,19 @@ void main(
         m[i] = uC[i + bone.z] * aWeight.z + b;
     }
     float4 skinned = float4(dot(p, m[0]), dot(p, m[1]), dot(p, m[2]), dot(p, m[3]));
+#ifdef GPU
+    float4 gw[4] = { uC[64], uC[65], uC[66], uC[67] };
+    float4 h = gtClip(skinned, gw);
+#else
     float4 h = float4(dot(skinned, uC[64]), dot(skinned, uC[65]), dot(skinned, uC[66]), dot(skinned, uC[67]));
+#endif
+#else
+#ifdef GPU
+    float4 gw[4] = { uC[0], uC[1], uC[2], uC[3] };
+    float4 h = gtClip(aPosition, gw);
 #else
     float4 h = float4(dot(aPosition, uC[0]), dot(aPosition, uC[1]), dot(aPosition, uC[2]), dot(aPosition, uC[3]));
+#endif
     vTex0 = aTex0;
 #endif
     vPosition = h;

@@ -14,6 +14,7 @@
 #include <platform/log.h>
 #include <platform/render.h>
 #include <arm_neon.h>
+#include <cstddef>
 #include <cstring>
 #include <vector>
 
@@ -742,7 +743,26 @@ enum Command : uint8_t
     CmdConstants,           // header: pixel << 8 | first register << 16; register count; 4 floats a register
     CmdDraw,                // DrawRecord
     CmdNativeDraw,          // NativeDrawRecord
-    CmdNativeCheck          // render check build: NativeCheckRecord, then its vertex and fragment constant floats
+    CmdNativeCheck,         // render check build: NativeCheckRecord, then its vertex and fragment constant floats
+    CmdCompactBegin,        // header: flags << 8
+    CmdCompactDraw,         // header: flags << 8; CompactDrawRecord (CompactCheckRecord with CompactCheck), its tail
+    CmdCompactEnd,          // header: flags << 8; with CompactCheck the run's native::Pass
+    CmdView                 // header: slot << 8; render::ViewRegisters * 4 floats
+};
+
+enum : DWORD
+{
+    // A render state word of the port: 0, or the GPU transform programs with view block slot value - 1
+    // (Device::setView); not a Direct3D state.
+    GpuTransformState = 255,
+    ViewSlots = 2
+};
+
+// Header flags of the compact commands.
+enum : uint32_t
+{
+    CompactCheck = 1,       // a render check shadow's record (its own mirror, compared with the translated draw)
+    CompactValid = 2        // the shadow followed the whole run
 };
 
 enum Transform : uint8_t
@@ -826,6 +846,36 @@ struct NativeCheckRecord
     uint32_t                        vertexFloats, fragmentFloats;
 };
 
+// A draw of a compact effect run (draw_record): the state words and constant registers the run changed since its
+// previous draw, applied to the resolver's mirror (undone at the run's end), and the draw. Its tail: the stage
+// textures (MaxSamplers pointers) when textures is 1, states (word, value) pairs of FixedState words, ranges register
+// ranges (a word: pixel bank << 31 | first << 16 | count, then 4 floats a register).
+struct CompactDrawRecord
+{
+    uint32_t                        draw;           // index in Frame::draws (geometry and viewport filled); NoDraw
+    EffectDraw                      programs;
+    uint8_t                         layout, primitive, textures, pad;
+    uint16_t                        states, ranges;
+    const render::BufferStorage*    vertexStorage;
+};
+
+enum : uint32_t
+{
+    NoDraw = 0xffffffffu,
+    CompactTextureWords = render::MaxSamplers * sizeof(void*) / 4,
+    // FixedState words up to the end of the sampler states: the ones a compact run changes.
+    CompactStateWords = (offsetof(FixedState, samplerStates) + sizeof(FixedState::samplerStates)) / 4
+};
+
+// Render check build: a shadow's compact draw for the translated draw at index compact.draw, with its geometry.
+struct CompactCheckRecord
+{
+    CompactDrawRecord               compact;
+    const void*                     vertices;
+    const uint16_t*                 indices;
+    uint32_t                        count, vertexCount;
+};
+
 // What an effect draw is made of: the device state, the stage textures, the constant registers and the pass's
 // programs (the resolver's mirrors, or the native renderer's).
 struct EffectSource
@@ -881,6 +931,8 @@ public:
     virtual ~EffectPass() {}
     // A draw of a pass that is not drawable is dropped; the pass logs why.
     virtual void dropped() const = 0;
+    // shadow_same_skip: compares the pass's held constant registers with their parameters (native::sameCheck).
+    virtual void checkHeld() const {}
 
     bool        drawable = true;        // false: the pass has no program
     EffectDraw  programs = { 0, 0, NoEffect, 0 };
@@ -1148,6 +1200,32 @@ public:
     uint32_t lastDrawIndex() const              { return m_lastDraw; }
     // Render check build: the native renderer's draw for the recorded draw at index draw.
     void recordNativeCheck(uint32_t draw, const NativeGeometry& geometry, const NativeDraw& native);
+    // Compact runs (draw_record): records a draw of the run (geometry, viewport, CompactDrawRecord; first: the run's
+    // first, which opens it on the render thread) and returns where its tail goes after the textures (given when
+    // textures is not null: marked read by the frame); the record stays without a draw when the frame cannot take
+    // one.
+    uint32_t* compactDraw(WinApplication* app, x86::CPU& cpu, const NativeGeometry& geometry,
+                          const EffectDraw& programs, const render::TextureStorage* const* textures, uint16_t states,
+                          uint16_t ranges, uint32_t tailWords, bool first);
+    // The end of a compact run whose first draw was recorded: the render thread undoes the run's state words.
+    void compactEnd();
+#if NFSC_RENDER_CHECK
+    // Render check build, shadow runs: the start (the render thread's mirror then holds the device state the run
+    // started from; false without a frame being recorded), a draw for the recorded draw at index draw (returns where
+    // its tail goes) and the end (pass: the run's table; valid: the shadow followed the whole run).
+    bool compactCheckBegin();
+    uint32_t* compactCheck(uint32_t draw, const NativeGeometry& geometry, const EffectDraw& programs,
+                           const render::TextureStorage* const* textures, uint16_t states, uint16_t ranges,
+                           uint32_t tailWords);
+    void compactCheckEnd(const void* pass, bool valid);
+#endif
+
+    // GPU transform: the view block of a slot (render::ViewRegisters registers) the draws with GpuTransformState
+    // slot + 1 read; recorded when it changed, and again in each new frame.
+    void setView(uint32_t slot, const float* registers);
+    // The gpu_transform of the frame being recorded: the setting, or 0 and 1 while frames are captured in turn
+    // (requestCapture).
+    int transformMode() const                   { return m_transformMode; }
 
     // Event queries: the frame an Issue(END) belongs to, and whether that frame has been submitted (game thread).
     uint32_t issueFrame() const                 { return m_frame ? m_frame->index : m_submitted; }
@@ -1198,6 +1276,11 @@ private:
         ++m_stateWrites;
     }
     void logAllState()                          { m_stateWrites += WriteLogSize + 1; }
+    // Records the state and constants changed while no frame was recorded, ahead of a draw.
+    void recordDirty();
+    void recordView(uint32_t slot);
+    // A new frame: its captures (requestCapture) and gpu_transform.
+    void beginCapture();
     void submit();
     HRESULT draw(WinApplication* app, x86::CPU& cpu, DWORD type, UINT primitives, const void* vertices,
                  const uint16_t* indices, uint32_t vertexCount, uint8_t layout, uint32_t texComponents,
@@ -1254,6 +1337,15 @@ private:
     uint32_t                m_drawSerial = 0, m_lastDraw = 0;
     uint32_t                m_nativeFrame = 0;          // frame of the native constant blocks below
     uint32_t                m_nativeVertex = render::NoConstants, m_nativeFragment = render::NoConstants;
+    float                   m_views[ViewSlots][render::ViewRegisters * 4] = {};
+    bool                    m_viewValid[ViewSlots] = {};
+    uint32_t                m_viewFrame[ViewSlots] = {};    // frame the slot was last recorded in
+    int                     m_transformSetting = -1;    // gpu_transform
+    int                     m_transformMode = 0;
+    // Frames still to capture (requestCapture), their name and the capture's gpu_transform order.
+    uint32_t                m_captureFrames = 0, m_captureIndex = 0;
+    bool                    m_captureTurns = false;
+    char                    m_captureName[40] = {};
 #if NFSC_RENDER_CHECK
     // The float banks as the reference writes leave them, and the registers written since the last draw.
     struct ConstantCheck

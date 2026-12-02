@@ -6,10 +6,16 @@
 #include "guestcall.h"
 #include "guestlock.h"
 #include "overlap.h"
+#include "sections.h"
 
 #include <lib/memmap.h>
+#include <lib/scheduler.h>
+#include <lib/teb.h>
 #include <native.h>
+#include <platform/perf.h>
 #include <recomp.h>
+
+#include <atomic>
 
 namespace nfsc
 {
@@ -18,10 +24,111 @@ namespace
 {
 
 pf::LwMutex s_gameStateLock("game_state", true);
+// perf_log: thread block of the outermost holder (0: none), its pf::perf::Holder kind + 1 (top byte) with its guest
+// thread id, and the outermost takes so far.
+std::atomic<x86::reg32> s_stateHolder{0};
+std::atomic<uint32_t> s_stateHolderKind{0};
+std::atomic<uint32_t> s_stateTakes{0};
+// perf_log: set while the display thread waits for the lock; outermost takes by other threads meanwhile are timed.
+std::atomic<bool> s_displayWaiting{false};
 
 // bRandom's global seed; the display thread's copy, taken as each overlapped call starts.
 const x86::reg32 RandomSeed = 0x00a4d3d0;
 win32::MemMap* s_displaySeed = nullptr;
+
+// The game state lock while a display call or an audio update runs beside the game thread (as ConcurrentLockGuard),
+// for the override of the guest function at address. With perf_log the display thread's waits are reported with
+// their parts, the outermost holder is recorded, and the outermost holds that begin during such a wait are timed.
+class StateLockGuard
+{
+public:
+    StateLockGuard(win32::WinApplication* app, const x86::CPU& cpu, x86::reg32 function)
+        :   m_locked(display::concurrent() || audioupdate::concurrent())
+        ,   m_outer(false)
+        ,   m_watched(false)
+    {
+        if (!m_locked)
+            return;
+        // section_copy_late: the lists may not change under the game thread's copy.
+        if (display::onDisplayThread(cpu))
+            sections::waitCopy();
+        if (display::onDisplayThread(cpu) && !rc::ld32(cpu.efs + win32::teb::HostLock))
+            lockOnDisplay(app, cpu);
+        else
+            lockReleasingContext(s_gameStateLock, app, cpu);
+        if (!pf::perf::enabled())
+            return;
+        if (display::concurrent())
+            pf::perf::overlap(pf::perf::OverlapStateLocks, 1);
+        if (s_stateHolder.load(std::memory_order_relaxed) == cpu.efs)
+            return;
+        m_outer = true;
+        s_stateTakes.fetch_add(1, std::memory_order_relaxed);
+        s_stateHolder.store(cpu.efs, std::memory_order_relaxed);
+        const int kind = win32::scheduler::holder(app->getMemory<win32::ThreadControl*>(cpu.efs +
+                                                                                         win32::teb::HostControl));
+        const uint32_t guestId = rc::ld32(cpu.efs + win32::teb::ThreadId);
+        s_stateHolderKind.store(uint32_t(kind + 1) << 24 | (guestId & 0xffffff), std::memory_order_relaxed);
+        if (!s_displayWaiting.load(std::memory_order_relaxed) || display::onDisplayThread(cpu))
+            return;
+        m_watched = true;
+        m_hold.kind = kind;
+        m_hold.guestId = guestId;
+        m_hold.hostThread = pf::perf::currentThread();
+        m_hold.function = function;
+        m_hold.caller = rc::ld32(cpu.esp);
+        m_hold.unlockedUs = pf::perf::gameUnlockedTotal();
+        m_hold.us = pf::perf::now();
+    }
+    ~StateLockGuard()
+    {
+        if (!m_locked)
+            return;
+        if (m_watched)
+        {
+            m_hold.us = pf::perf::now() - m_hold.us;
+            m_hold.unlockedUs = pf::perf::gameUnlockedTotal() - m_hold.unlockedUs;
+            pf::perf::stateLockHold(m_hold);
+        }
+        if (m_outer)
+        {
+            s_stateHolderKind.store(0, std::memory_order_relaxed);
+            s_stateHolder.store(0, std::memory_order_relaxed);
+        }
+        s_gameStateLock.unlock();
+    }
+
+private:
+    StateLockGuard(const StateLockGuard&) = delete;
+    StateLockGuard& operator=(const StateLockGuard&) = delete;
+
+    static void lockOnDisplay(win32::WinApplication* app, const x86::CPU& cpu)
+    {
+        if (s_gameStateLock.tryLock())
+            return;
+        const bool timed = pf::perf::enabled();
+        if (timed)
+            s_displayWaiting.store(true, std::memory_order_relaxed);
+        pf::perf::StateWait wait{};
+        const uint32_t holder = s_stateHolderKind.load(std::memory_order_relaxed);
+        wait.holder = int(holder >> 24) - 1;
+        wait.guestId = holder & 0xffffff;
+        const uint32_t takes = s_stateTakes.load(std::memory_order_relaxed);
+        const uint32_t start = pf::perf::now();
+        lockReleasingContext(s_gameStateLock, app, cpu);
+        if (!timed)
+            return;
+        s_displayWaiting.store(false, std::memory_order_relaxed);
+        wait.us = pf::perf::now() - start;
+        wait.takes = s_stateTakes.load(std::memory_order_relaxed) - takes;
+        pf::perf::stateLockWait(wait);
+    }
+
+    const bool m_locked;
+    bool m_outer;
+    bool m_watched;
+    pf::perf::StateHold m_hold{};
+};
 
 }
 
@@ -33,6 +140,16 @@ void starting()
     if (!s_displaySeed)
         s_displaySeed = new win32::MemMap(16);
     rc::st32(s_displaySeed->getBlockStart(), rc::ld32(RandomSeed));
+    if (sections::lateCopy())
+        sections::beginLateCopy();
+    else
+        sections::copyForDisplay();
+}
+
+void started()
+{
+    if (sections::lateCopy())
+        sections::copyForDisplay();
 }
 
 }
@@ -43,7 +160,7 @@ void starting()
     {                                                                                           \
     void sub_##address(win32::WinApplication* app, x86::CPU& cpu)                               \
     {                                                                                           \
-        const ConcurrentLockGuard guard(s_gameStateLock, app, cpu);                             \
+        const StateLockGuard guard(app, cpu, 0x##address);                                      \
         sub_##address##_guest(app, cpu);                                                        \
     }                                                                                           \
     }
@@ -102,12 +219,11 @@ NFSC_GAME_STATE_LOCKED(7a0590)
 NFSC_GAME_STATE_LOCKED(7a4680)
 // VisibleSectionManager::ActivateOverlay (another inlined copy of that search).
 NFSC_GAME_STATE_LOCKED(7a3160)
-// Walks of that list: FindDrivableSection(bVector3) (the display call's light flares), FindClosestBoundary.
-NFSC_GAME_STATE_LOCKED(7a3290)
-NFSC_GAME_STATE_LOCKED(7a03e0)
+// Walks of that list: FindDrivableSection(bVector3) (below), FindClosestBoundary (below).
 
 #undef NFSC_GAME_STATE_LOCKED
 
+void sub_7a3290_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_46db30_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_46db70_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_46daa0_guest(win32::WinApplication* app, x86::CPU& cpu);
@@ -142,7 +258,7 @@ void sub_46db30(win32::WinApplication* app, x86::CPU& cpu)
 {
     if (displayRandom(app, cpu, &sub_46daa0_guest))
         return;
-    const ConcurrentLockGuard guard(s_gameStateLock, app, cpu);
+    const StateLockGuard guard(app, cpu, 0x46db30);
     sub_46db30_guest(app, cpu);
 }
 
@@ -151,8 +267,25 @@ void sub_46db70(win32::WinApplication* app, x86::CPU& cpu)
 {
     if (displayRandom(app, cpu, &sub_46dae0_guest))
         return;
-    const ConcurrentLockGuard guard(s_gameStateLock, app, cpu);
+    const StateLockGuard guard(app, cpu, 0x46db70);
     sub_46db70_guest(app, cpu);
+}
+
+// VisibleSectionManager::FindDrivableSection(bVector3) (scenery culling of each view, light flares): on the display
+// thread of an overlapped call on the copied section lists (sections.cpp), elsewhere under the game state lock.
+void sub_7a3290(win32::WinApplication* app, x86::CPU& cpu)
+{
+    if (sections::findDrivableOnCopy(app, cpu))
+        return;
+    const StateLockGuard guard(app, cpu, 0x7a3290);
+    sub_7a3290_guest(app, cpu);
+}
+
+// VisibleSectionManager::FindClosestBoundary (sections.cpp), under the game state lock.
+void sub_7a03e0(win32::WinApplication* app, x86::CPU& cpu)
+{
+    const StateLockGuard guard(app, cpu, 0x7a03e0);
+    sections::findClosestBoundary(app, cpu);
 }
 
 }

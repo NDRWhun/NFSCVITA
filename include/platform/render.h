@@ -125,7 +125,60 @@ enum VertexProgram : uint8_t
     VpWorld1,
     VpWorldNormalMap1,
     VpUcap1,
+    // GPU transform programs (setting gpu_transform, shaders/transform.h): the WorldViewProj registers hold the world
+    // matrix, the view block (uV) the view's matrices; constant block in uniform buffer 2.
+    VpWorldGpu,
+    VpWorldLowGpu,
+    VpPrelitGpu,
+    VpSkyGpu,
+    VpWorldNormalMapGpu,
+    VpRoadGpu,
+    VpWorldBoneGpu,
+    VpWaterGpu,
+    VpGhostGpu,
+    VpCasterGpu,
+    VpCasterDepthGpu,
+    VpDepthGpu,
+    VpDepthSkinnedGpu,
+    VpCarGpu,
+    VpGlassGpu,
+    VpGlassLowGpu,
+    VpCarNormalMapGpu,
+    VpUcapGpu,
+    VpCarNormalMap1Gpu,
+    VpGlass1Gpu,
+    VpRoad1Gpu,
+    VpWorld1Gpu,
+    VpWorldNormalMap1Gpu,
+    VpUcap1Gpu,
     VpCount
+};
+
+// The per-object parameters a GPU transform program does without (the CPU need not set them): it computes them from
+// the world matrix and the view block, or does not read their registers.
+enum : uint8_t
+{
+    RoleWorldViewProj = 1,      // WorldViewProj: its registers hold the world matrix instead
+    RoleWorld = 2,              // cmWorldMat
+    RoleWorldView = 4,          // cmWorldView
+    RoleWorldTranspose = 8,     // cmWorldMatTranspose
+    RoleEye = 16,               // cvLocalEyePos
+    RoleLight = 32,             // cvLocalLightVec
+    RoleHeadlight = 64          // cmHeadlight1WVP
+};
+
+// The view block of the GPU transform programs (uV, uniform buffer 1), float4 registers; matrices as Direct3D
+// constant registers (register j: column j).
+enum : uint32_t
+{
+    ViewViewProj = 0,           // view * projection, 4 registers
+    ViewView = 4,               // view, its first 3 columns
+    ViewEye = 7,                // eye position (x, y, z, 1)
+    ViewHeadlight = 8,          // the headlight view's view * projection * texture bias, 4 registers
+    ViewRegisters = 12,
+    ViewBuffer = 1,             // the view block's uniform buffer
+    BlockBuffer = 2,            // the constant block's uniform buffer in GPU transform programs
+    MaxViews = 255              // view blocks of a frame
 };
 
 enum FragmentProgram : uint8_t
@@ -207,8 +260,10 @@ enum : uint8_t
 {
     ProgramClampConstants = 1,  // ps_1_x: the constant registers read clamped to [-1, 1]
     ProgramProjectStage0 = 2,   // ps_1_x reading tex t0 with all four coordinates: uProj
-    ProgramFog = 4              // fixed-function fog from uFog: in a fragment program after the vertex program's
+    ProgramFog = 4,             // fixed-function fog from uFog: in a fragment program after the vertex program's
                                 // factor; in a vertex program, COLOR1 = (fog colour * (1 - factor), factor)
+    ProgramVertexRegisters = 8  // a fragment program that reads none of its pass's pixel registers (the vertex
+                                // program reads them as uP)
 };
 
 // Constant blocks: arrays of floats; the field tables below give the uniform names.
@@ -282,6 +337,10 @@ struct VertexProgramInfo
     uint8_t             biasRegister;   // NoBias, or the register whose x is the mip bias of sampler 0
     uint8_t             flags;          // ProgramFog: the block has uFog
     uint16_t            pixelOffset, fogOffset;     // float offsets of uP and uFog
+    uint8_t             gpuProgram = 0; // its GPU transform program, 0 for none
+    uint8_t             roles = 0;      // GPU transform programs: Role* bits; 0 for the others
+    uint8_t             worldRegister = 0;  // GPU transform programs: the first WorldViewProj register
+    uint8_t             cpuProgram = 0; // GPU transform programs: the program it replaces; the others: itself
 };
 
 // An effect fragment program's block: uAlphaTest, uC (registers c0..), uProj (the stage 0 projection: z and w
@@ -427,7 +486,8 @@ struct DrawState
     uint8_t                 depthFunc;
     uint8_t                 cullMode;
     uint8_t                 factorOutput;   // FactorOutput; FactorNone with the alpha test
-    uint8_t                 pad[2];
+    uint8_t                 view;           // GPU transform programs: 1 + the frame's view block (Frame::views)
+    uint8_t                 pad;
 };
 
 struct Viewport
@@ -488,6 +548,11 @@ struct Frame
     uint32_t    constantCount, constantCapacity;   // floats
     uint8_t*    vertices;                           // GPU-visible arena for user-pointer draws
     uint32_t    vertexBytes, vertexCapacity;
+    // View blocks of the GPU transform programs (ViewRegisters * 4 floats each): offsets into constants.
+    uint32_t    views[MaxViews];
+    uint32_t    viewCount;
+    // The shown image is written to the capture folder under this name (no extension); empty: not captured.
+    char        capture[48];
 
     // The layer's recording of the frame: resolve (render thread, before the frame is drawn) completes the
     // draws from it. Null: the draws are complete.

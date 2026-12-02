@@ -4,21 +4,26 @@
 #include "collision.h"
 #include "feng.h"
 #include "guestcall.h"
+#include "hudports.h"
 #include "physics.h"
 #include "scenery.h"
+#include "sections.h"
 #include "sim.h"
 #include "vehicle.h"
+#include "vehrender.h"
 
 #include <lib/controls.h>
 #include <lib/memmap.h>
 #include <lib/window.h>
 #include <platform/config.h>
+#include <winapi/d3d9_direct.h>
 #include <platform/log.h>
 #include <platform/perf.h>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <strings.h>
 #include <vector>
@@ -29,6 +34,7 @@ namespace nfsc {
 void sub_7fb090(win32::WinApplication* app, x86::CPU& cpu);    // WRoadNav::FindPath
 void sub_427bf0(win32::WinApplication* app, x86::CPU& cpu);    // AIVehicle::ResetVehicleToRoadPos
 void sub_7fb060(win32::WinApplication* app, x86::CPU& cpu);    // WRoadNav::CancelPathFinding
+void sub_4194b0(win32::WinApplication* app, x86::CPU& cpu);    // AIVehicleHuman::SetAiControl
 
 namespace bench {
 
@@ -80,8 +86,10 @@ const x86::reg32 SkipFeDisableTraffic = 0x00A9E644;     // byte
 const x86::reg32 SkipFeTrafficDensity = 0x00A9E640;     // float, percent in the roaming world
 const x86::reg32 SkipFeDisableCops = 0x00A63158;        // byte, 1 in the image
 // AIVehicleHuman (this of Update): mAiControl, the IVehicleAI interface and its drive-to WRoadNav (GetDriveToNav
-// 0x43BB70 returns interface +0x38).
+// 0x43BB70 returns interface +0x38). mAiControl is +0x10 of the part at +0x28C whose vtable (0x9C5004) reads it
+// (+8) and sets it with SetAiControl (+0xC, 0x4194B0, one bool), as Update's control toggle does at 0x43C6BA.
 const x86::reg32 HumanAiControl = 0x29C;                // byte
+const x86::reg32 HumanAiControlPart = 0x28C;
 const x86::reg32 HumanVehicleAi = 0x44;
 const x86::reg32 HumanDriveToNav = HumanVehicleAi + 0x38;
 // WRoadNav: valid flag, navigation type (AStarSearch::Service 0x80B9A0 sets 3 with a path, 2 without), road position
@@ -155,6 +163,13 @@ const uint32_t PromptEveryUs = 1000000;
 const uint32_t PromptPressUs = 150000;
 const float StuckRadius = 15.0f;
 const uint32_t StuckUs = 12000000;              // in StuckRadius this long: stuck, the car is reset
+// Stuck again this soon within this distance of the last stuck place: the car is reset at another road node this
+// far away and gets a new target.
+const uint32_t StuckAgainUs = 30000000;
+const float StuckAgainRadius = 2.0f * StuckRadius;
+const float ResetNodeMinDistance = 40.0f;
+const float ResetNodeMaxDistance = 300.0f;
+const uint32_t MaxControlLines = 5;
 const float MaxStep = 100.0f;                   // longer moves in one frame are resets, not driven
 
 const char* const s_flowNames[] = {
@@ -186,9 +201,11 @@ uint32_t s_timeouts = 0;
 int s_targetLines = 0;
 bool s_aiSeen = false;
 bool s_resetRequest = false;
+bool s_resetElsewhere = false;      // the reset request is for another road node
 bool s_retryTarget = false;
 int s_pathRetries = 0;
 uint32_t s_targets = 0, s_reached = 0, s_noPath = 0, s_dropped = 0, s_resets = 0, s_requests = 0;
+uint32_t s_elsewhere = 0, s_controlBack = 0;
 std::vector<uint8_t> s_sectionLoaded;
 // Road nodes reachable from the car's segment (pickTarget's search), and the search's marks.
 std::vector<uint32_t> s_reachable;
@@ -295,6 +312,49 @@ double seconds()
     return double(pf::perf::now() - s_startUs) / 1000000.0;
 }
 
+// Screen captures (bench_capture): the bench seconds still to capture at, in order, and their kind.
+std::vector<double> s_captures;
+size_t s_nextCapture = 0;
+bool s_captureTurns = false;
+
+void configureCaptures()
+{
+    const char* list = pf::Config::getString("bench_capture", "");
+    for (const char* p = list; *p;)
+    {
+        char* end = nullptr;
+        const double at = strtod(p, &end);
+        if (end == p)
+            break;
+        if (at >= 0.0)
+            s_captures.push_back(at);
+        p = end;
+        while (*p == ',' || *p == ' ')
+            ++p;
+    }
+    std::sort(s_captures.begin(), s_captures.end());
+    s_captureTurns = pf::Config::getBool("bench_capture_turns", false);
+    if (!s_captures.empty())
+        pf::logInfo("bench: %u screen captures from %.1f s%s", unsigned(s_captures.size()), s_captures.front(),
+                    s_captureTurns ? ", three frames each (gpu_transform 0, 1, 0)" : "");
+}
+
+// Requests the capture of the next frame once the bench time reaches the next capture second.
+void captureFrames()
+{
+    if (s_nextCapture >= s_captures.size() || seconds() < s_captures[s_nextCapture])
+        return;
+    char name[40];
+    const unsigned tenths = unsigned(s_captures[s_nextCapture] * 10.0 + 0.5);
+    if (s_captureTurns)
+        snprintf(name, sizeof(name), "%s_%05u", s_roam ? "roam" : "race", tenths);
+    else
+        snprintf(name, sizeof(name), "%s_%05u_t%d", s_roam ? "roam" : "race", tenths,
+                 pf::Config::getInt("gpu_transform", 1));
+    win32::d3d9::direct::requestCapture(name, s_captureTurns);
+    ++s_nextCapture;
+}
+
 // First racer added as a player (a simable without a character), or 0.
 x86::reg32 playerRacer(x86::reg32 status)
 {
@@ -353,7 +413,10 @@ void framePresented(uint32_t presentUs)
     collision::logShadow();
     feng::logShadow();
     scenery::logShadow();
+    hud::logShadow();
+    sections::logShadow();
     vehicle::logShadow();
+    vehrender::logShadow();
     bankcode::logShadow();
     audiodecode::logShadow();
     if (s_frameCount == s_frames.size())
@@ -484,8 +547,8 @@ void reachableNodes(x86::reg32 nav)
 }
 
 // A road node connected to the car's segment between nearest and farthest metres from it (the try nearest to that
-// range when none is), by the benchmark's own random sequence: the game's generator stays untouched.
-bool pickTarget(x86::reg32 nav, const float* from, float nearest, float farthest, x86::reg32* index)
+// range when none is) and its position, by the benchmark's own random sequence: the game's generator stays untouched.
+bool pickNode(x86::reg32 nav, const float* from, float nearest, float farthest, x86::reg32* index, float* at)
 {
     reachableNodes(nav);
     if (s_reachable.empty())
@@ -506,10 +569,47 @@ bool pickTarget(x86::reg32 nav, const float* from, float nearest, float farthest
         {
             best = outside;
             *index = candidate;
-            memcpy(s_target, position, sizeof(s_target));
+            memcpy(at, position, 3 * sizeof(float));
         }
     }
     return true;
+}
+
+bool pickTarget(x86::reg32 nav, const float* from, float nearest, float farthest, x86::reg32* index)
+{
+    return pickNode(nav, from, nearest, farthest, index, s_target);
+}
+
+// Unit vector from a road node to the other end of its first valid segment; false when it has none.
+bool nodeDirection(x86::reg32 node, const float* at, float* direction)
+{
+    const x86::reg32 nodes = dword(RoadNodes);
+    const x86::reg32 segments = dword(RoadSegments);
+    const x86::reg32 nodeCount = dword(RoadNodeCount);
+    const x86::reg32 segmentCount = dword(RoadSegmentCount);
+    const x86::reg32 record = nodes + node * RoadNodeSize;
+    const x86::reg32 links = std::min<x86::reg32>(byte(record + RoadNodeSegments), MaxNodeSegments);
+    for (x86::reg32 i = 0; i < links; ++i)
+    {
+        const x86::reg32 segment = rc::ld16(record + RoadNodeSegmentIndex + i * 2);
+        if (segment >= segmentCount)
+            continue;
+        const x86::reg32 ends = segments + segment * RoadSegmentSize;
+        const x86::reg32 first = rc::ld16(ends), second = rc::ld16(ends + 2);
+        const x86::reg32 other = first == node ? second : first;
+        if (other >= nodeCount || other == node)
+            continue;
+        float position[3];
+        vector(nodes + other * RoadNodeSize, position);
+        const float d[3] = { position[0] - at[0], position[1] - at[1], position[2] - at[2] };
+        const float length = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        if (length < 1.0f)
+            continue;
+        for (int k = 0; k < 3; ++k)
+            direction[k] = d[k] / length;
+        return true;
+    }
+    return false;
 }
 
 // AIVehicle::ResetVehicleToRoadPos (0x427BF0, on IVehicleAI) at the drive-to nav's road position and direction: the
@@ -524,6 +624,31 @@ void resetCar(win32::WinApplication* app, x86::CPU& cpu, x86::reg32 ai, x86::reg
     ++s_resets;
     s_retryTarget = s_targetActive && s_pathRetries < MaxPathRetries;
     s_targetActive = false;
+}
+
+// ResetVehicleToRoadPos at a connected road node ResetNodeMinDistance-ResetNodeMaxDistance metres from the car,
+// facing along one of its segments; the current target is dropped, so the next request picks a new one. False when
+// no node with a segment was found.
+bool resetCarElsewhere(win32::WinApplication* app, x86::CPU& cpu, x86::reg32 ai, x86::reg32 nav)
+{
+    float from[3], at[3], direction[3];
+    vector(nav + NavPosition, from);
+    x86::reg32 node = 0;
+    if (!pickNode(nav, from, ResetNodeMinDistance, ResetNodeMaxDistance, &node, at)
+        || !nodeDirection(node, at, direction))
+        return false;
+    memcpy(win32::g_guestBase + s_scratch + ScratchPosition, at, 12);
+    memcpy(win32::g_guestBase + s_scratch + ScratchDirection, direction, 12);
+    callGuest(app, cpu, &sub_427bf0, ai + HumanVehicleAi,
+              { s_scratch + ScratchPosition, s_scratch + ScratchDirection });
+    ++s_resets;
+    ++s_elsewhere;
+    pf::logInfo("bench: %.2f s reset done at road node %u, %.0f m away, a new target follows", seconds(),
+                unsigned(node), flatDistance(from, at));
+    s_retryTarget = false;
+    s_targetActive = false;
+    s_pathRetries = 0;
+    return true;
 }
 
 // Presses Cross on the game's prompts (see PromptAfterUs), so a run never waits for the player.
@@ -613,11 +738,12 @@ void frameRoam(x86::reg32 flow)
 {
     static x86::reg32 s_mode = ~0u;
     static bool s_inWorld = false;
-    static uint32_t s_worldUs = 0, s_anchorUs = 0;
-    static float s_origin[3], s_anchor[3], s_last[3];
+    static uint32_t s_worldUs = 0, s_anchorUs = 0, s_stuckUs = 0;
+    static float s_origin[3], s_anchor[3], s_last[3], s_stuckAt[3];
+    static bool s_stuckBefore = false;
     static double s_driven = 0.0;
     static uint32_t s_jumps = 0, s_loaded = 0, s_resident = 0;
-    static uint32_t s_base[7];
+    static uint32_t s_base[9];
 
     const x86::reg32 status = dword(RaceStatus);
     const x86::reg32 mode = status ? dword(status + PlayMode) : ~0u;
@@ -664,7 +790,8 @@ void frameRoam(x86::reg32 flow)
         memcpy(s_anchor, position, sizeof(s_anchor));
         memcpy(s_last, position, sizeof(s_last));
         s_resident = sectionsLoaded(true);
-        const uint32_t base[7] = { s_targets, s_reached, s_noPath, s_dropped, s_resets, s_requests, s_timeouts };
+        const uint32_t base[9] = { s_targets, s_reached, s_noPath, s_dropped, s_resets, s_requests, s_timeouts,
+                                   s_elsewhere, s_controlBack };
         memcpy(s_base, base, sizeof(s_base));
         s_phase.store(Recording, std::memory_order_release);
         return;
@@ -687,10 +814,18 @@ void frameRoam(x86::reg32 flow)
         }
         else if (now - s_anchorUs >= StuckUs)
         {
-            pf::logInfo("bench: %.2f s stuck for %u s at (%.0f, %.0f, %.0f), resetting the car to the road", seconds(),
-                        unsigned(StuckUs / 1000000u), position[0], position[1], position[2]);
+            const bool again = s_stuckBefore && now - s_stuckUs <= StuckAgainUs
+                            && distance(position, s_stuckAt) <= StuckAgainRadius;
+            pf::logInfo("bench: %.2f s stuck for %u s at (%.0f, %.0f, %.0f)%s", seconds(),
+                        unsigned(StuckUs / 1000000u), position[0], position[1], position[2],
+                        again ? " again, resetting the car at another road node"
+                              : ", resetting the car to the road");
             s_resetRequest = true;
+            s_resetElsewhere = again;
             s_anchorUs = now;
+            s_stuckBefore = true;
+            s_stuckUs = now;
+            memcpy(s_stuckAt, position, sizeof(s_stuckAt));
         }
     }
     s_loaded += sectionsLoaded(false);
@@ -706,9 +841,10 @@ void frameRoam(x86::reg32 flow)
         return;
     snprintf(s_extra, sizeof(s_extra), " | roam: driven %.2f km (%u jumps over %.0f m left out), sections loaded %u "
              "(%u resident at the start), targets %u: reached %u, without a path %u, path lost %u, path requests %u "
-             "(timed out %u), stuck resets %u", s_driven / 1000.0, s_jumps, MaxStep, s_loaded, s_resident,
-             s_targets - s_base[0], s_reached - s_base[1], s_noPath - s_base[2], s_dropped - s_base[3],
-             s_requests - s_base[5], s_timeouts - s_base[6], s_resets - s_base[4]);
+             "(timed out %u), stuck resets %u (%u at another road node), AI control given back %u",
+             s_driven / 1000.0, s_jumps, MaxStep, s_loaded, s_resident, s_targets - s_base[0], s_reached - s_base[1],
+             s_noPath - s_base[2], s_dropped - s_base[3], s_requests - s_base[5], s_timeouts - s_base[6],
+             s_resets - s_base[4], s_elsewhere - s_base[7], s_controlBack - s_base[8]);
     s_endReason = reason;
     pf::logInfo("bench: %.2f s measurement ended: %s", seconds(), reason);
     s_phase.store(Stopping, std::memory_order_release);
@@ -761,6 +897,7 @@ void configure()
         pf::logError("bench: bench_mode=%s is neither race nor roam, race used", mode);
     s_exit = pf::Config::getBool("bench_exit", false);
     s_startUs = pf::perf::now();
+    configureCaptures();
     // No profile: career messages and progress of the owner's save stay out of the run, and nothing is saved.
     setDword(MemcardEnabled, 0);
     if (s_roam)
@@ -836,6 +973,7 @@ void frame()
     else
         frameRace();
     answerPrompts();
+    captureFrames();
     if (s_phase.load(std::memory_order_acquire) == Done && s_exit && !s_quit)
     {
         s_quit = true;
@@ -851,8 +989,17 @@ void humanUpdate(win32::WinApplication* app, x86::CPU& cpu)
     static int s_state = -1;
     const x86::reg32 ai = cpu.ecx;
     const x86::reg32 nav = dword(ai + HumanDriveToNav);
-    const bool control = byte(ai + HumanAiControl) != 0;
     const bool valid = nav && byte(nav + NavValid);
+    if (valid && s_aiSeen && !byte(ai + HumanAiControl))
+    {
+        // The game turned the AI's control of the car off: the roam gives it back, as the game's own toggle sets it.
+        callGuest(app, cpu, &sub_4194b0, ai + HumanAiControlPart, { 1 });
+        ++s_controlBack;
+        if (s_controlBack <= MaxControlLines)
+            pf::logInfo("bench: %.2f s the AI's control of the car was off, given back: AI control %d", seconds(),
+                        int(byte(ai + HumanAiControl)));
+    }
+    const bool control = byte(ai + HumanAiControl) != 0;
     const int state = (control ? 1 : 0) | (nav ? 2 : 0) | (valid ? 4 : 0);
     if (state != s_state)
     {
@@ -885,8 +1032,11 @@ void humanUpdate(win32::WinApplication* app, x86::CPU& cpu)
     if (s_resetRequest)
     {
         s_resetRequest = false;
-        resetCar(app, cpu, ai, nav);
-        pf::logInfo("bench: %.2f s reset done", seconds());
+        if (!s_resetElsewhere || !resetCarElsewhere(app, cpu, ai, nav))
+        {
+            resetCar(app, cpu, ai, nav);
+            pf::logInfo("bench: %.2f s reset done", seconds());
+        }
     }
     if (findingPath(nav))
         return;

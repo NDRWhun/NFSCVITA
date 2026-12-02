@@ -1,19 +1,31 @@
 // Sky (vs_1_1). Registers: WorldViewProj c0-c3, cfSkyFogFalloff c4. Colour rgb as given with alpha 0.5, the
 // texture coordinate as given; the fog factor saturate((z - c4.y) * c4.x) of the object height (uFog: colour,
-// enable) as COLOR1 = (fog colour * (1 - factor), factor).
+// enable) as COLOR1 = (fog colour * (1 - factor), factor). GPU: c0-c3 hold the world matrix (clip position:
+// transform.h).
+
+#ifdef GPU
+#include "transform.h"
+#else
+#define BLOCK
+#endif
 
 void main(
     float4 aPosition,
     float4 aColor,
     float4 aTex0,
-    uniform float4 uC[5],
-    uniform float4 uFog,
+    uniform float4 uC[5] BLOCK,
+    uniform float4 uFog BLOCK,
     float4 out vPosition : POSITION,
     float4 out vColor : COLOR0,
     float4 out vColor1 : COLOR1,
     float4 out vTex0 : TEXCOORD0)
 {
+#ifdef GPU
+    float4 gw[4] = { uC[0], uC[1], uC[2], uC[3] };
+    vPosition = gtClip(aPosition, gw);
+#else
     vPosition = float4(dot(aPosition, uC[0]), dot(aPosition, uC[1]), dot(aPosition, uC[2]), dot(aPosition, uC[3]));
+#endif
     float haze = (1.0 - saturate((aPosition.z - uC[4].y) * uC[4].x)) * uFog.w;
     vColor1 = float4(uFog.rgb * haze, 1.0 - haze);
     vColor = float4(aColor.zyx, 0.5);

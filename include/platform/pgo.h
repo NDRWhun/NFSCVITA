@@ -12,7 +12,7 @@ constexpr const char* FileName = "nfsc.gcov";
 constexpr const char* FileName = "nfsc.profraw";
 #endif
 
-// Writes the profile to path every 30 seconds from a low-priority thread.
+// Writes the profile to path every pgo_interval seconds (30; 0: only at the exit) from a low-priority thread.
 void start(const char* path);
 // Writes the profile now.
 void write();

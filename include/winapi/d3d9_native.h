@@ -3,9 +3,10 @@
 
 // Native renderer for effect passes: per-pass tables built once from the parsed effects (programs, states, the
 // registers and layout of each parameter's constant), and a run that applies them to its own mirror of the device
-// state and constant registers and records finished draws (render::DrawState and constant blocks) instead of going
-// through the effect and device layers. In the render check build a run shadows the translated path's draws and
-// its draws are compared with theirs on the render thread.
+// state and constant registers and records finished draws (render::DrawState and constant blocks), or compact draws
+// (the state words and registers changed since the last one) the render thread builds, instead of going through the
+// effect and device layers. In the render check build a run shadows the translated path's draws and its draws, both
+// kinds, are compared with theirs on the render thread.
 
 #include <winapi/d3d9_internal.h>
 #include <cstddef>
@@ -44,6 +45,7 @@ struct PassConstant
 {
     bool            pixel;
     uint16_t        first, count;   // registers
+    x86::reg32      handle = 0;     // the parameter's handle
     const uint32_t* version;        // the parameter block's change counter value
     const void*     effect;         // for the conversion (nativeRegisters)
     const void*     constant;
@@ -63,6 +65,30 @@ struct PassOp
     const uint32_t* version;        // commits: the parameter block's change counter value
 };
 
+enum DirectKind : uint8_t
+{
+    DirectRows,                 // a 4x4 float matrix stored by rows
+    DirectColumns,              // stored by columns
+    DirectVector                // a float4 vector
+};
+
+// A parameter whose constants a run writes when it is set: its constants (copies or transposes of its storage, no
+// other constant on their registers, no state reading it).
+struct DirectParam
+{
+    x86::reg32      handle;
+    uint8_t         kind;       // DirectKind
+    uint8_t         targets;
+    uint16_t        constant[2];    // into Pass::constants
+    bool            transpose[2];
+    const uint8_t*  storage;    // the parameter's values
+};
+
+enum : uint32_t
+{
+    MaxDirect = 32
+};
+
 struct Pass
 {
     EffectDraw                  programs;
@@ -72,6 +98,9 @@ struct Pass
     std::vector<PassConstant>   constants;
     std::vector<PassOp>         apply;          // BeginPass order
     std::vector<PassOp>         commits;        // CommitChanges order
+    std::vector<DirectParam>    direct;         // at most MaxDirect
+    std::vector<uint8_t>        directConstant; // per constant: written by its parameter's setter in direct runs
+    const void*                 owner;          // the effect
     // The states the technique's Begin saves and its End restores.
     uint8_t                     savedRender[MaxRenderStates];
     uint8_t                     savedStage[MaxStages][D3DTSS_COUNT];
@@ -82,22 +111,41 @@ struct Pass
 // The table of pass index of the technique handle of the effect behind the guest pointer effect; null when it has
 // none (no programs, or a technique that saves the vertex input).
 Pass* pass(x86::reg32 effect, x86::reg32 technique, uint32_t index);
+// The table of the pass the effect behind the guest pointer effect has begun; null outside BeginPass or without one.
+Pass* activePass(x86::reg32 effect);
 // The registers of a constant from its parameter's current value (scratch: 4 * count floats, maybe not used).
 const float* nativeRegisters(const PassConstant& constant, float* scratch);
 // The effects' parameter change counter.
 uint32_t changes();
+// SetMatrix (matrix) or SetVectorArray of one vector on the effect owner.
+void setParameter(const void* owner, x86::reg32 handle, const float* values, bool matrix);
+// shadow_same_skip (check of effect_same_skip): at each draw, every constant of the pass whose registers are taken
+// to hold its parameter's current value (unchanged version, registers not written since its upload) is compared with
+// the registers its parameter gives now. A result of one constant (run: of a native run, else of the effect layer).
+bool sameCheck();
+void sameChecked(bool equal, bool run, bool pixel, uint32_t first, uint32_t count);
 
 // A run of one effect pass: the states the pass and the flush set, the constant registers, its draws.
 class Run
 {
 public:
-    // emit: production run (records draws, brings the device up to date at the end); else a render check shadow.
-    explicit Run(bool emit) : m_emit(emit) {}
+    enum Mode : uint8_t
+    {
+        Emit,           // production: records finished draws, brings the device up to date at the end
+        Compact,        // production: records compact draws (the render thread builds them), as Emit at the end
+        Shadow          // render check shadow of the translated path
+    };
+    explicit Run(Mode mode) : m_mode(mode) {}
 
-    // The device state before the effect's Begin.
-    void begin(Device* device, Pass* pass);
+    // The device state before the effect's Begin; direct: the pass's direct parameters are written by setDirect;
+    // compactCheck (shadows): its draws are checked as compact draws, else as finished draws.
+    void begin(Device* device, Pass* pass, bool direct = false, bool compactCheck = false);
     // The pass's states and constants (BeginPass).
     void beginPass();
+    // Direct runs after BeginPass: a setter of a direct parameter of the pass's effect (owner; a matrix's 16 floats
+    // or a vector's 4) keeps its value for its constants at the next commit and for the parameter at the run's end
+    // (production) or compares it with it (shadows); false for other parameters, which go through the effect.
+    bool setDirect(const void* owner, x86::reg32 handle, const float* values, bool matrix);
     void renderState(DWORD state, DWORD value);
     void samplerState(DWORD sampler, DWORD type, DWORD value);
     // The states and constants of parameters changed since (CommitChanges).
@@ -120,6 +168,8 @@ public:
     // Starts whose state or registers differed from the device's after begin, and starts so far.
     uint64_t syncsDiffer() const            { return m_syncsDiffer; }
     uint64_t syncs() const                  { return m_syncs; }
+    // Shadows: ends the run's compact records (valid: the shadow followed the whole run).
+    void compactCheckEnd(bool valid);
 #endif
 
 private:
@@ -150,30 +200,55 @@ private:
         NativeGeometry  geometry;
         NativeDraw      draw;
         uint32_t        vertex, fragment;       // offsets into m_keptFloats
+        // Shadows: the compact draw's textures (when sent) and tail at compact in m_keptCompact.
+        uint32_t        compact, compactWords;
+        uint16_t        states, ranges;
+        bool            textures;
     };
 
     // Fixed state words up to the end of the sampler states, the ones a run writes.
-    enum : uint32_t { StateWords = (offsetof(FixedState, samplerStates) + sizeof(FixedState::samplerStates)) / 4 };
+    enum : uint32_t { StateWords = CompactStateWords };
 
     DWORD value(const PassState& state) const;
     void applyState(const PassState& state);
     void touch(uint32_t word)
     {
-        m_touched[word >> 5] |= 1u << (word & 31);
+        const uint32_t bit = 1u << (word & 31);
+        m_touched[word >> 5] |= bit;
         ++m_stateChanges;
+        if (!(m_drawTouched[word >> 5] & bit))
+        {
+            m_drawTouched[word >> 5] |= bit;
+            m_drawWords[m_drawWordCount++] = uint16_t(word);
+        }
     }
+    // Compact draws: the stage textures (true when they differ from the ones last sent), the tail's size and
+    // register range count, and the tail (the state words and registers changed since the last one).
+    bool compactTextures(const render::TextureStorage** textures);
+    uint32_t tailWords(uint16_t* ranges) const;
+    void writeTail(uint32_t* out);
+    // Clears what the next compact draw sends.
+    void resetCompact();
+    // Production: records the state words and registers changed since the last compact draw, without a draw.
+    void flushCompact(WinApplication* app, x86::CPU& cpu);
     void syncState(bool delta);
     bool touchLogged();
     template< typename S > void endTouched(S& writes);
     template< typename S > void endAll(S& writes);
     void upload(PassConstant& constant);
+    // Writes a constant's registers into the bank; returns their stamp.
+    uint64_t store(const PassConstant& constant, const float* values);
+    // The registers of the direct parameters set since the last commit.
+    void commitDirect();
     bool held(const PassConstant& constant) const;
+    // shadow_same_skip: the constants whose banks hold their upload, against their parameters.
+    void checkHeld() const;
     void syncRegisters(bool delta);
     bool build(DWORD type, UINT vertices, UINT startIndex, UINT count, NativeGeometry& geometry, NativeDraw& draw,
                BlockInputs& blocks);
     static void writeBlocks(const void* context, float* vertex, float* fragment);
 
-    bool        m_emit;
+    Mode        m_mode;
     Device*     m_device = nullptr;
     Pass*       m_pass = nullptr;
     Mirror      m_state;
@@ -211,6 +286,23 @@ private:
     const render::TextureStorage*   m_lastVolume2 = nullptr;
     std::vector<Kept>   m_kept;
     std::vector<float>  m_keptFloats;
+    // Compact draws: the state words touched and the registers written since the last one, the textures last sent.
+    uint32_t                        m_drawTouched[(StateWords + 31) / 32] = {};
+    uint16_t                        m_drawWords[StateWords];
+    uint32_t                        m_drawWordCount = 0;
+    uint32_t                        m_drawDirty[2][2] = {};
+    const render::TextureStorage*   m_sentTextures[render::MaxSamplers] = {};
+    bool                            m_texturesSent = false;
+    bool                            m_compactOpen = false;      // the run's first compact draw is recorded
+    // Direct setters: on, the pass began, the direct parameters set in the run and since the last commit (bit per
+    // Pass::direct entry), their last values as given.
+    bool                            m_direct = false, m_passBegun = false;
+    uint32_t                        m_pendingMask = 0, m_uncommitted = 0;
+    float                           m_pendingValues[MaxDirect][16];
+#if NFSC_RENDER_CHECK
+    bool                            m_compactCheck = false;     // shadows: the run's compact draws are recorded
+    std::vector<uint32_t>           m_keptCompact;
+#endif
 };
 
 }}}

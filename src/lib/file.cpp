@@ -2,6 +2,7 @@
 #include <platform/filesystem.h>
 #include <platform/log.h>
 #include <platform/sync.h>
+#include <platform/watchdog.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <dirent.h>
@@ -296,6 +297,7 @@ void File::closeDescriptor()
         m_position = position > 0 ? long(position) : 0;
         leavePool();
     }
+    const pf::watchdog::FileCall call("file close (pool)");
     close(m_file);
     m_file = -1;
 }
@@ -319,7 +321,10 @@ bool File::openDescriptor(int flags)
         evictOldest();
     for (;;)
     {
-        m_file = open(m_filename.c_str(), flags, 0664);
+        {
+            const pf::watchdog::FileCall call("file open");
+            m_file = open(m_filename.c_str(), flags, 0664);
+        }
         if (m_file >= 0)
             break;
         if ((errno != EMFILE && errno != ENFILE) || !evictOldest())
@@ -457,6 +462,7 @@ File::~File()
     {
         if (m_pooled)
             leavePool();
+        const pf::watchdog::FileCall call("file close");
         close(m_file);
         pf::logDebug("closing file %s", m_filename.c_str());
     }
@@ -485,7 +491,11 @@ x86::reg32 File::seek(x86::reg32 mode, x86::sreg32 offset)
         RC_ASSERT(false);
         break;
     }
-    x86::reg32 result = x86::reg32(lseek(fd, offset, seekMode));
+    x86::reg32 result;
+    {
+        const pf::watchdog::FileCall call("file seek");
+        result = x86::reg32(lseek(fd, offset, seekMode));
+    }
     release();
     return result;
 }
@@ -498,11 +508,15 @@ x86::reg32 File::read(void* buffer, x86::reg32 max, x86::reg32* totalRead)
         *totalRead = 0;
         return 0;
     }
-    const off_t offset = m_readFilter || m_readSource ? lseek(fd, 0, SEEK_CUR) : 0;
-    if (m_readSource && offset >= 0)
-        *totalRead = m_readSource(fd, x86::reg32(offset), static_cast<x86::reg8*>(buffer), max);
-    else
-        *totalRead = x86::reg32(::read(fd, buffer, max));
+    off_t offset = 0;
+    {
+        const pf::watchdog::FileCall call(m_readSource ? "file read (world texture cache)" : "file read");
+        offset = m_readFilter || m_readSource ? lseek(fd, 0, SEEK_CUR) : 0;
+        if (m_readSource && offset >= 0)
+            *totalRead = m_readSource(fd, x86::reg32(offset), static_cast<x86::reg8*>(buffer), max);
+        else
+            *totalRead = x86::reg32(::read(fd, buffer, max));
+    }
     release();
     if (m_readFilter && offset >= 0 && *totalRead != x86::reg32(-1))
         m_readFilter(x86::reg32(offset), static_cast<x86::reg8*>(buffer), *totalRead);
@@ -512,7 +526,10 @@ x86::reg32 File::read(void* buffer, x86::reg32 max, x86::reg32* totalRead)
 x86::reg32 File::write(const void* buffer, x86::reg32 max, x86::reg32* totalWritten)
 {
     const int fd = acquire();
-    *totalWritten = x86::reg32(::write(fd, buffer, max));
+    {
+        const pf::watchdog::FileCall call("file write");
+        *totalWritten = x86::reg32(::write(fd, buffer, max));
+    }
     if (fd >= 0)
         release();
     return *totalWritten == max;

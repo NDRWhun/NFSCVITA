@@ -5,12 +5,18 @@
 #include <platform/log.h>
 #include <platform/perf.h>
 #include <platform/sync.h>
+#include <platform/watchdog.h>
 #include "gxm_render.h"
 #include <psp2/gxm.h>
 #include <psp2/display.h>
+#include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/sysmem.h>
+#include <psp2/kernel/threadmgr.h>
+#include <psp2/io/fcntl.h>
+#include <psp2/io/stat.h>
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <strings.h>
@@ -61,7 +67,9 @@ struct DisplayData
     void*       address;
     uint32_t    vblanks;
     uint32_t    frameIndex;     // game image shown by this display buffer; 0: a repeat
+    uint32_t    frame;          // render::Frame::index of a Direct3D frame; 0: none
     uint32_t    endSceneTime;   // perf::now() after the image's sceGxmEndScene
+    char        capture[48];    // render::Frame::capture of the image; empty: not captured
 };
 
 struct QuadVertex
@@ -69,6 +77,42 @@ struct QuadVertex
     float x, y;
     float u, v;
 };
+
+// Setting render_phases: the render thread's steps for a Direct3D frame, in order. Each ends at a time taken in run().
+enum Step
+{
+    StepResolve,    // the frame's resolve callback (Direct3D state into draws)
+    StepPlan,       // scenes planned
+    StepPrograms,   // shader programs looked up or created
+    StepSort,       // view blocks and draw order per scene
+    StepRecord,     // command lists recorded (helpers included)
+    StepScenes,     // scenes begun, lists executed, scenes ended
+    StepPresent,    // the present scene (offscreen image to the display) and a system dialog
+    StepQueue,      // sceGxmDisplayQueueAddEntry
+    StepReport,     // perf counters and the perf_log lines this thread writes
+    StepCount
+};
+const char* const StepNames[StepCount] = { "resolve", "plan", "programs", "sort", "record", "scenes", "present", "queue",
+                                           "report" };
+const uint32_t SlowStartUs = 50000;  // a frame's render start this long after its submit is counted
+
+// The part of [a, b] inside [from, to] (now() times).
+uint32_t overlapUs(uint32_t a, uint32_t b, uint32_t from, uint32_t to)
+{
+    const uint32_t begin = int32_t(a - from) > 0 ? a : from;
+    const uint32_t end = int32_t(b - to) < 0 ? b : to;
+    return int32_t(end - begin) > 0 ? end - begin : 0;
+}
+
+// CPU time of the calling thread in microseconds.
+uint32_t threadCpuUs()
+{
+    SceKernelThreadInfo info;
+    info.size = sizeof(info);
+    if (sceKernelGetThreadInfo(sceKernelGetThreadId(), &info) < 0)
+        return 0;
+    return uint32_t(info.runClocks);
+}
 
 uint32_t alignUp(uint32_t value, uint32_t alignment)
 {
@@ -159,12 +203,62 @@ uint32_t later(uint32_t a, uint32_t b)
     return int32_t(a - b) > 0 ? a : b;
 }
 
+// Writes a display buffer (A8B8G8R8, DisplayStride pixels a row) as a binary PPM to the capture folder.
+void writeCapture(const void* address, const char* name)
+{
+    static const char* const Folder = "ux0:data/NFSCVITA/capture";
+    sceIoMkdir(Folder, 0777);
+    char path[128];
+    snprintf(path, sizeof(path), "%s/%s.ppm", Folder, name);
+    const SceUID file = sceIoOpen(path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
+    const uint32_t chunkRows = 32;
+    uint8_t* rows = file >= 0 ? static_cast<uint8_t*>(malloc(chunkRows * DisplayWidth * 3)) : nullptr;
+    if (!rows)
+    {
+        logError("gxm: capture %s not written (0x%08x)", path, unsigned(file));
+        if (file >= 0)
+            sceIoClose(file);
+        return;
+    }
+    char header[32];
+    const int length = snprintf(header, sizeof(header), "P6\n%u %u\n255\n", DisplayWidth, DisplayHeight);
+    bool ok = sceIoWrite(file, header, length) == length;
+    const uint8_t* pixels = static_cast<const uint8_t*>(address);
+    for (uint32_t y = 0; y < DisplayHeight && ok; y += chunkRows)
+    {
+        const uint32_t count = std::min(chunkRows, DisplayHeight - y);
+        for (uint32_t r = 0; r < count; ++r)
+        {
+            const uint8_t* in = pixels + (y + r) * DisplayStride * 4;
+            uint8_t* out = rows + r * DisplayWidth * 3;
+            for (uint32_t x = 0; x < DisplayWidth; ++x)
+            {
+                out[3 * x] = in[4 * x];
+                out[3 * x + 1] = in[4 * x + 1];
+                out[3 * x + 2] = in[4 * x + 2];
+            }
+        }
+        const int bytes = int(count * DisplayWidth * 3);
+        ok = sceIoWrite(file, rows, bytes) == bytes;
+    }
+    free(rows);
+    sceIoClose(file);
+    if (ok)
+        logInfo("gxm: captured %s", path);
+    else
+        logError("gxm: capture %s incomplete", path);
+}
+
 void displayCallback(const void* data)
 {
     const DisplayData* display = static_cast<const DisplayData*>(data);
+    if (display->capture[0])
+        writeCapture(display->address, display->capture);
     const bool perfOn = perf::enabled();
     const bool timed = display->frameIndex && perfOn;
     const uint32_t start = perfOn ? perf::now() : 0;
+    if (perfOn)
+        perf::frameMoment(display->frame, perf::MomentCallback);
     // The callback runs once the frame is rendered and the previous callback returned. Starting clearly after
     // that return, it starts at the GPU's completion of the frame.
     const bool startIsGpuDone = perfOn && int32_t(start - s_lastCallbackEnd) > int32_t(GpuDoneGapUs);
@@ -185,7 +279,16 @@ void displayCallback(const void* data)
     frameBuffer.pixelformat = SCE_DISPLAY_PIXELFORMAT_A8B8G8R8;
     frameBuffer.width = DisplayWidth;
     frameBuffer.height = DisplayHeight;
-    sceDisplaySetFrameBuf(&frameBuffer, SCE_DISPLAY_SETBUF_NEXTFRAME);
+    if (!watchdog::screenShown())
+        sceDisplaySetFrameBuf(&frameBuffer, SCE_DISPLAY_SETBUF_NEXTFRAME);
+    // A shown frame keeps the system from suspending the game for lack of input (cutscenes, attract movies, runs
+    // without input); about once a second. The screen may still dim.
+    static uint32_t s_powerTickFrames = 0;
+    if (++s_powerTickFrames >= 30)
+    {
+        s_powerTickFrames = 0;
+        sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND);
+    }
     const uint32_t vblanks = display->vblanks ? display->vblanks : 1;
     if (s_waitFromFlip)
     {
@@ -202,7 +305,10 @@ void displayCallback(const void* data)
     {
         const uint32_t end = perf::now();
         if (timed)
+        {
             perf::add(perf::FlipWait, end - start);
+            perf::frameShown(uint32_t(sceDisplayGetVcount()), vblanks);
+        }
         s_lastCallbackStart = start;
         s_secondLastCallbackEnd = s_lastCallbackEnd;
         s_lastCallbackEnd = end;
@@ -301,6 +407,28 @@ struct Device::Impl
     uint32_t                presentIndex = 0;           // game presents shown so far
     Present                 shown = {};                 // image last presented
 
+    // Setting render_phases (perf_log): the render thread's steps, logged with the perf lines (logSteps).
+    struct StepStats
+    {
+        uint32_t    frames = 0;
+        uint64_t    sum[StepCount] = {};
+        uint32_t    max[StepCount] = {};
+        uint64_t    idleUs = 0;                         // between loops: waiting for a job
+        uint32_t    programs = 0, programUs = 0, programMaxUs = 0, targets = 0;
+        uint32_t    slowStarts = 0;                     // render start over SlowStartUs after the submit
+        // The frame whose render start came latest after its submit: the previous loop's steps and the time after
+        // that loop inside the gap, and that loop's wall and CPU time.
+        uint32_t    worstGap = 0, worstFrame = 0, worstIdle = 0, worstLoopUs = 0, worstLoopCpuUs = 0;
+        uint32_t    worstStep[StepCount] = {};
+    };
+    bool                    stepsOn = false;
+    uint32_t                submitAt[FrameRenderer::Slots] = {};    // now() of each slot's last submit, under jobLock
+    StepStats               steps;
+    uint32_t                stepAt[StepCount + 1] = {};             // last loop: its start, then each step's end
+    uint32_t                stepCpuUs = 0;                          // its CPU time
+    bool                    stepValid = false;
+    uint32_t                kickedAt = 0, queuedAt = 0;
+
     bool initCore();
     bool initSurfaces();
     bool initPrograms();
@@ -308,6 +436,9 @@ struct Device::Impl
 
     static int threadEntry(void* self);
     void run();
+    void stepsStart(const render::Frame* frame, uint32_t start, uint32_t submit);
+    void stepsEnd(bool frame, uint32_t end);
+    void logSteps();
     void present(const Present& image, uint32_t frameIndex);
     void presentFrame(const render::Frame& frame, uint32_t frameIndex);
     void blitPrograms(float power);     // colour^(power / gamma)
@@ -315,7 +446,9 @@ struct Device::Impl
     int  updateLayer(uint32_t width, uint32_t height);
     void drawQuad(const Rect& display, float u0, float v0, float u1, float v1, const SceGxmTexture* texture,
                   bool textured);
-    void queueDisplay(uint32_t vblanks, uint32_t frameIndex);
+    // capture: the name the image is captured under (render::Frame::capture), or null; frame: the Direct3D frame's
+    // render::Frame::index, 0 for a layer image.
+    void queueDisplay(uint32_t vblanks, uint32_t frameIndex, const char* capture = nullptr, uint32_t frame = 0);
 };
 
 // ---- Initialisation ------------------------------------------------------------------------------------------------
@@ -553,6 +686,7 @@ void Device::Impl::run()
         Present image;
         bool queued = false;
         render::Frame* frame = nullptr;
+        uint32_t submit = 0;
         {
             LockGuard guard(jobLock);
             while (running && !pending && !frameJobCount)
@@ -574,6 +708,7 @@ void Device::Impl::run()
             {
                 // Direct3D frames first, in order; a layer present waits for them.
                 frame = frameJobs[frameJobFirst];
+                submit = submitAt[frame->index % FrameRenderer::Slots];
                 frameJobFirst = (frameJobFirst + 1) % FrameRenderer::Slots;
                 --frameJobCount;
                 queued = true;
@@ -590,8 +725,17 @@ void Device::Impl::run()
 
         const bool timed = perf::enabled() && queued;
         const uint32_t start = timed ? perf::now() : 0;
+        const bool stepped = stepsOn && queued;
+        if (stepped)
+            stepsStart(frame, start, submit);
+        if (frame)
+            perf::frameMoment(frame->index, perf::MomentRenderStart);
         if (frame && frame->resolve)
             frame->resolve(*frame);
+        if (frame)
+            perf::frameMoment(frame->index, perf::MomentResolved);
+        if (stepped)
+            stepAt[StepResolve + 1] = perf::now();
         uint32_t calls = 0, triangles = 0;
         if (frame && timed)
         {
@@ -607,11 +751,120 @@ void Device::Impl::run()
             presentFrame(*frame, ++presentIndex);
         else
             present(image, queued ? ++presentIndex : 0);
+        if (stepped)
+        {
+            if (frame)
+            {
+                const FrameRenderer::DrawTimes& t = frames.drawTimes();
+                stepAt[StepPlan + 1] = t.planned;
+                stepAt[StepPrograms + 1] = t.programs;
+                stepAt[StepSort + 1] = t.sorted;
+                stepAt[StepRecord + 1] = t.recorded;
+                stepAt[StepScenes + 1] = t.scenes;
+                stepAt[StepPresent + 1] = kickedAt;
+                stepAt[StepQueue + 1] = queuedAt;
+            }
+            else
+            {
+                // A layer image: all of it counts as the present step.
+                for (int s = StepPlan; s < StepQueue; ++s)
+                    stepAt[s + 1] = stepAt[StepResolve + 1];
+                stepAt[StepQueue + 1] = perf::now();
+            }
+        }
         if (timed)
             perf::add(perf::Render, perf::now() - start);
-        if (queued)
-            perf::framePresented(calls, triangles);
+        if (queued && perf::framePresented(calls, triangles) && stepsOn)
+            logSteps();
+        if (stepped)
+            stepsEnd(frame != nullptr, perf::now());
     }
+}
+
+// Render thread, before a queued job's steps: the time since the last loop and, for a Direct3D frame, how long after
+// its submit its render starts and which steps of the last loop that wait covers.
+void Device::Impl::stepsStart(const render::Frame* frame, uint32_t start, uint32_t submit)
+{
+    const uint32_t lastEnd = stepAt[StepCount];
+    if (stepValid)
+        steps.idleUs += start - lastEnd;
+    if (frame && submit && int32_t(start - submit) > 0)
+    {
+        const uint32_t gap = start - submit;
+        if (gap > SlowStartUs)
+            ++steps.slowStarts;
+        if (gap > steps.worstGap)
+        {
+            steps.worstGap = gap;
+            steps.worstFrame = frame->index;
+            for (int s = 0; s < StepCount; ++s)
+                steps.worstStep[s] = stepValid ? overlapUs(stepAt[s], stepAt[s + 1], submit, start) : 0;
+            steps.worstIdle = overlapUs(stepValid ? lastEnd : submit, start, submit, start);
+            steps.worstLoopUs = stepValid ? lastEnd - stepAt[0] : 0;
+            steps.worstLoopCpuUs = stepValid ? stepCpuUs : 0;
+        }
+    }
+    stepAt[0] = start;
+    stepCpuUs = threadCpuUs();
+}
+
+// Render thread, after a queued job's report: its steps into the interval's sums.
+void Device::Impl::stepsEnd(bool frame, uint32_t end)
+{
+    stepAt[StepCount] = end;
+    stepCpuUs = threadCpuUs() - stepCpuUs;
+    stepValid = true;
+    if (!frame)
+        return;
+    ++steps.frames;
+    for (int s = 0; s < StepCount; ++s)
+    {
+        const uint32_t us = int32_t(stepAt[s + 1] - stepAt[s]) > 0 ? stepAt[s + 1] - stepAt[s] : 0;
+        steps.sum[s] += us;
+        steps.max[s] = std::max(steps.max[s], us);
+    }
+    const FrameRenderer::DrawTimes& t = frames.drawTimes();
+    steps.programs += t.programsCreated;
+    steps.programUs += t.programUs;
+    steps.programMaxUs = std::max(steps.programMaxUs, t.programMaxUs);
+    steps.targets += t.targetsCreated;
+}
+
+// Render thread, after the perf lines of an interval (render_phases).
+void Device::Impl::logSteps()
+{
+    const StepStats& s = steps;
+    const double n = s.frames ? double(s.frames) : 1.0;
+    char line[1024];
+    int length = snprintf(line, sizeof(line), "perf: render steps %u frames, ms/frame (max):", s.frames);
+    for (int i = 0; i < StepCount && length < int(sizeof(line)); ++i)
+        length += snprintf(line + length, sizeof(line) - size_t(length), " %s %.2f (%.1f)", StepNames[i],
+                           double(s.sum[i]) / 1000.0 / n, double(s.max[i]) / 1000.0);
+    if (length < int(sizeof(line)))
+        length += snprintf(line + length, sizeof(line) - size_t(length),
+                           ", between %.2f | programs created %u in %.1f ms (max %.1f), render targets %u | render start "
+                           "over %u ms after submit %u, latest %.1f ms (frame %u):", double(s.idleUs) / 1000.0 / n,
+                           s.programs, double(s.programUs) / 1000.0, double(s.programMaxUs) / 1000.0, s.targets,
+                           SlowStartUs / 1000, s.slowStarts, double(s.worstGap) / 1000.0, s.worstFrame);
+    for (int i = 0; i < StepCount && length < int(sizeof(line)); ++i)
+    {
+        if (s.worstStep[i] >= 50)
+            length += snprintf(line + length, sizeof(line) - size_t(length), " %s %.1f", StepNames[i],
+                               double(s.worstStep[i]) / 1000.0);
+    }
+    LogStats log;
+    logTakeStats(&log);
+    if (length < int(sizeof(line)))
+        snprintf(line + length, sizeof(line) - size_t(length),
+                 " between %.1f; the loop before it %.1f ms, cpu %.1f ms | log %u lines, %u writes in %.1f ms (max %.1f), "
+                 "lock waits %u in %.1f ms (max %.1f), left out %u, failed %u (last 0x%08x), "
+                 "queued max %u KB, now %u bytes unwritten for %u ms", double(s.worstIdle) / 1000.0,
+                 double(s.worstLoopUs) / 1000.0, double(s.worstLoopCpuUs) / 1000.0, log.lines, log.writes,
+                 double(log.writeUs) / 1000.0, double(log.writeMaxUs) / 1000.0, log.lockWaits,
+                 double(log.lockWaitUs) / 1000.0, double(log.lockWaitMaxUs) / 1000.0, log.dropped,
+                 log.errors, unsigned(log.lastError), log.queuedMax / 1024, log.queued, log.queueAgeMs);
+    logInfo("%s", line);
+    steps = StepStats{};
 }
 
 // Next 4 vertices of the quad ring for a display rectangle.
@@ -837,21 +1090,32 @@ void Device::Impl::presentFrame(const render::Frame& frame, uint32_t frameIndex)
         sceGxmEndScene(context, nullptr, frames.doneNotification(frame));
     }
     if (perf::enabled())
+    {
         endSceneTime = perf::now();
+        perf::frameMoment(frame.index, perf::MomentKicked);
+    }
     shown = Present{};
     if (ime::prepareFrame())
         ime::drawFrame(displayData[backBuffer], DisplayWidth, DisplayHeight, DisplayStride, displaySync[backBuffer]);
-    queueDisplay(frames.vblanks(frame), frameIndex);
+    if (stepsOn)
+        kickedAt = perf::now();
+    const uint32_t index = frame.index;
+    queueDisplay(frames.vblanks(frame), frameIndex, frame.capture, index);
+    perf::frameMoment(index, perf::MomentQueued);
+    if (stepsOn)
+        queuedAt = perf::now();
 }
 
-void Device::Impl::queueDisplay(uint32_t vblanks, uint32_t frameIndex)
+void Device::Impl::queueDisplay(uint32_t vblanks, uint32_t frameIndex, const char* capture, uint32_t frame)
 {
     sceGxmPadHeartbeat(&displaySurface[backBuffer], displaySync[backBuffer]);
     DisplayData data;
     data.address = displayData[backBuffer];
     data.vblanks = vblanks;
     data.frameIndex = frameIndex;
+    data.frame = frame;
     data.endSceneTime = endSceneTime;
+    snprintf(data.capture, sizeof(data.capture), "%s", capture ? capture : "");
     const bool timed = frameIndex && perf::enabled();
     const uint32_t start = timed ? perf::now() : 0;
     const int result = sceGxmDisplayQueueAddEntry(displaySync[frontBuffer], displaySync[backBuffer], &data);
@@ -892,6 +1156,10 @@ bool Device::init()
         return false;
     }
 
+    m_impl->stepsOn = perf::enabled() && Config::getBool("render_phases", false);
+    m_impl->frames.timeDraws(m_impl->stepsOn);
+    if (m_impl->stepsOn)
+        logInfo("gxm: render thread steps timed (render_phases=1)");
     m_impl->running = true;
     m_impl->thread = new Thread("render", &Impl::threadEntry, m_impl, Thread::PriorityHigh, 256 * 1024,
                                 cores::renderMask());
@@ -1026,8 +1294,12 @@ render::Frame* Device::beginFrame(uint32_t width, uint32_t height)
 void Device::submitFrame(render::Frame* frame, uint32_t vblanks)
 {
     Impl& impl = *m_impl;
+    perf::frameMoment(frame->index, perf::MomentSubmit);
+    const uint32_t submitTime = impl.stepsOn ? perf::now() : 0;
     impl.frames.submitted(frame, vblanks);
     LockGuard guard(impl.jobLock);
+    if (impl.stepsOn)
+        impl.submitAt[frame->index % FrameRenderer::Slots] = submitTime ? submitTime : 1;
     // beginFrame waited for the slot, so the queue has room.
     impl.frameJobs[(impl.frameJobFirst + impl.frameJobCount) % FrameRenderer::Slots] = frame;
     ++impl.frameJobCount;
@@ -1099,6 +1371,11 @@ void Device::release(render::DepthStorage* depth)
 void Device::release(render::BufferStorage* buffer)
 {
     m_impl->frames.release(buffer);
+}
+
+MemoryCounts Device::memoryCounts()
+{
+    return m_impl->frames.memoryCounts();
 }
 
 }}

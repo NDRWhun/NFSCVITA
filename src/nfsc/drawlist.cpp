@@ -60,6 +60,41 @@ x86::reg32 arg(const x86::CPU& cpu, int index)
     return rc::ld32(cpu.esp + 4 + 4 * index);
 }
 
+// The guest data of the meshes ahead is requested while the current one is tested and recorded (submit_prefetch=1).
+bool prefetchAhead()
+{
+    static const bool s_prefetch = pf::Config::getBool("submit_prefetch", true);
+    return s_prefetch;
+}
+
+void prefetch(x86::reg32 address)
+{
+    __builtin_prefetch(rc::host(address));
+}
+
+// While mesh i is handled: mesh i + 2 (its three cache lines), and the effect, first texture slot and next record
+// slot of mesh i + 1 (whose lines were requested one mesh before). Reads only; nothing the submission does changes.
+void prefetchMeshes(x86::reg32 info, x86::reg32 solid, x86::reg32 i, x86::reg32 count)
+{
+    const x86::reg32 base = rc::ld32(info + 0x14);
+    if (i + 2 < count)
+    {
+        const x86::reg32 mesh = base + (i + 2) * MeshSize;
+        prefetch(mesh);
+        prefetch(mesh + 0x40);
+        prefetch(mesh + 0x8f);
+    }
+    if (i + 1 < count)
+    {
+        const x86::reg32 mesh = base + (i + 1) * MeshSize;
+        prefetch(rc::ld32(mesh + 0x34));
+        prefetch(rc::ld32(solid + 0x2c) + 8 * x86::reg32(rc::ld8(mesh + 0x18)));
+        const x86::reg32 index = rc::ld32(RecordCount);
+        if (index + 1 < MaxRecords)
+            __builtin_prefetch(rc::host(Records + (index + 1) * RecordSize), 1);
+    }
+}
+
 // A replacement texture swap: the replacement entry and the solid's texture slot.
 struct Swap
 {
@@ -250,8 +285,18 @@ void sub_729320(win32::WinApplication* app, x86::CPU& cpu)
     Swap swaps[MaxSwaps];
     const uint32_t swapCount = applyReplacements(model, swaps);
     const x86::reg32 meshes = rc::ld32(info + 0x10);
+    const bool ahead = prefetchAhead();
+    if (ahead && x86::sreg32(meshes) > 1)
+    {
+        const x86::reg32 next = rc::ld32(info + 0x14) + MeshSize;
+        prefetch(next);
+        prefetch(next + 0x40);
+        prefetch(next + 0x8f);
+    }
     for (x86::reg32 i = 0; x86::sreg32(i) < x86::sreg32(rc::ld32(info + 0x10)) && x86::sreg32(meshes) > 0; ++i)
     {
+        if (ahead)
+            prefetchMeshes(info, solid, i, rc::ld32(info + 0x10));
         const x86::reg32 mesh = rc::ld32(info + 0x14) + i * MeshSize;
         x86::reg32 effect = rc::ld32(mesh + 0x34);
         if (const x86::reg32 overrides = rc::ld32(info + 0x1c))

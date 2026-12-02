@@ -131,6 +131,16 @@ void timerFired(uint32_t callback, uint32_t microseconds);
 uint32_t now();
 // Any thread.
 void add(Counter counter, uint32_t microseconds);
+// How the render thread's wait for the command list helpers ended (commandLists).
+enum ListWait
+{
+    ListNoWait,         // the helpers' ranges were done when the render thread had recorded its own
+    ListWaited,         // it waited for them
+    ListRaised          // it waited and raised a lowered helper (gxm_list_priority) for the wait
+};
+// Render thread, per frame recorded into command lists: the ranges each recorder took (the render thread first) and
+// its wait for the helpers after its own ranges.
+void commandLists(const uint32_t* ranges, int recorders, ListWait wait, uint32_t waitUs);
 void overlap(Overlap counter, uint32_t value);
 
 // Where the display thread waits (counted only on the thread named by setDisplayThread).
@@ -189,14 +199,62 @@ void audioLockTaken(AudioLockPart part);
 void deviceWait(const char* shim, uint32_t caller, uint32_t microseconds);
 // Any thread: time a preempting thread (timer callback, raised guest priority) waited for the execution lock.
 void preemptWait(uint32_t microseconds);
+// One wait of the display thread for the game state lock.
+struct StateWait
+{
+    uint32_t us;            // from the first failed attempt until the display thread has the lock
+    uint32_t takes;         // outermost takes of the lock by other threads meanwhile
+    int holder;             // Holder kind of the outermost holder when the wait began, -1: none recorded
+    uint32_t guestId;       // its guest thread id
+};
+void stateLockWait(const StateWait& wait);
+// An outermost hold of the game state lock by another thread that began while the display thread waited for it.
+struct StateHold
+{
+    uint32_t us;            // the hold
+    uint32_t unlockedUs;    // of it, the game thread's time without the execution lock
+    int kind;               // Holder kind of the holding thread
+    uint32_t guestId;       // its guest thread id
+    int hostThread;         // its host thread id
+    uint32_t function;      // guest address of the locked function
+    uint32_t caller;        // its guest return address
+};
+void stateLockHold(const StateHold& hold);
+// Game thread's time without the execution lock since start (gameBlocked), wrapping.
+uint32_t gameUnlockedTotal();
 // Display callback: GPU time of one frame, from the later of its sceGxmEndScene and the previous frame's
 // completion until its own completion; only reported for frames whose completion time is known.
 void gpuBusy(uint32_t microseconds);
 // Called on the display callback's thread at each gpuBusy with its time.
 typedef void (*GpuObserver)(uint32_t microseconds);
 void setGpuObserver(GpuObserver observer);
-// Render thread, after each game frame it queued; logs one line about every 5 s.
-void framePresented(uint32_t drawCalls, uint32_t triangles);
+// GPU event timeline: moments in the life of a Direct3D frame (by its frame index), the display thread's event query
+// waits for one, and GPU memory blocks allocated; logged as the "perf: gpu query" line.
+enum FrameMoment
+{
+    MomentSubmit,       // handed to the render thread (Present)
+    MomentRenderStart,  // the render thread took it
+    MomentResolved,     // its draws resolved
+    MomentRecorded,     // its scenes planned and their command lists recorded
+    MomentKicked,       // its last scene ended (all of it handed to the GPU)
+    MomentQueued,       // queued for display (sceGxmDisplayQueueAddEntry returned)
+    MomentCallback,     // its display callback started (the GPU finished it, or the display queue reached it)
+    MomentCount
+};
+// Any thread: the moment happens now for the frame.
+void frameMoment(uint32_t frame, FrameMoment moment);
+// Display thread: an event query waited for the GPU to finish the frame, from startUs to endUs (now() times).
+void queryWait(uint32_t frame, uint32_t startUs, uint32_t endUs);
+// An event query found its frame finished without waiting.
+void queryDone();
+// Any thread: a GPU memory block of the heap or pool named (a string that lives on) took this long to allocate and
+// map, starting at startUs.
+void memoryBlock(const char* name, uint32_t startUs, uint32_t microseconds);
+// Display callback of a game frame, after its vblank wait: the vblank counter now and the vblanks the frame asked for.
+void frameShown(uint32_t vcount, uint32_t vblanks);
+
+// Render thread, after each game frame it queued; logs one line about every 5 s (then returns true).
+bool framePresented(uint32_t drawCalls, uint32_t triangles);
 // Called on the render thread after each log line with the interval length in microseconds.
 typedef void (*Reporter)(uint32_t intervalUs);
 void setReporter(Reporter reporter);

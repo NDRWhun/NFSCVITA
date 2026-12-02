@@ -55,6 +55,8 @@ public:
     void setThreadEnd(x86::reg32 threadId);
     // Logs every blocked wait: thread, timeout, and each handle with its kind and state. For the hang watchdog.
     static void logWaiters();
+    // Objects that exist now (events, semaphores, mutexes, thread ends).
+    static int liveCount();
 
     static void init();
     static void fini();

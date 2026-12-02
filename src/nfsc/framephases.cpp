@@ -2,10 +2,12 @@
 #include "display.h"
 #include "overlap.h"
 #include "scenery.h"
+#include "sections.h"
 #include "solids.h"
 
 #include <native.h>
 #include <recomp.h>
+#include <platform/layers.h>
 #include <platform/log.h>
 #include <platform/perf.h>
 #include <platform/sync.h>
@@ -53,6 +55,7 @@ void sub_55dfc0_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_55ebd0_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_55cd60_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_55caa0_guest(win32::WinApplication* app, x86::CPU& cpu);
+void sub_76ada0_guest(win32::WinApplication* app, x86::CPU& cpu);
 
 namespace phases
 {
@@ -107,6 +110,60 @@ uint32_t s_chunkId[ChunkIds];
 uint32_t s_chunkUs[ChunkIds];
 uint32_t s_chunkCount[ChunkIds];
 
+// Sim steps per game frame: frames by step count over the interval (the last bucket: that many or more).
+const int StepBuckets = 9;
+uint32_t s_stepFrames[StepBuckets];
+// Game thread's waits for a running display call before the frame's barrier over the interval, by guest return
+// address; frames that had one and the time they waited.
+const int EarlySites = 16;
+uint32_t s_earlySite[EarlySites];
+uint32_t s_earlyCount[EarlySites];
+uint32_t s_earlyUs[EarlySites];
+uint32_t s_earlyFrames = 0;
+uint32_t s_earlyFrameUs = 0;
+
+// The serial part over the interval (game thread only): frames, their totals (all, with an early barrier), the parts,
+// barriers passed in its regions by site, and the display thread's front end waits (under s_lock).
+const char* const s_serialNames[SerialPartCount] = {
+    "events", "releases", "frees", "sections", "anim", "world", "render", "camera", "streaming", "post",
+    "filecallbacks", "frontend", "start" };
+uint32_t s_serialFrames = 0, s_serialUs = 0, s_serialEarlyFrames = 0, s_serialEarlyUs = 0, s_serialMaxUs = 0;
+uint32_t s_serialParts[SerialPartCount];
+const int RegionSites = 16;
+uint32_t s_regionSite[RegionCount][RegionSites];
+uint32_t s_regionCount[RegionCount][RegionSites];
+uint32_t s_flushEndUs = 0;
+// The hand-over around the frame's first wait over the interval (game thread): waits, the display thread's start
+// latency; waits begun before the call ended, their wake-up after the call's end and their relock; waits begun after
+// it (the game thread later than the display call) and by how much; relocks with the lock held by another thread.
+uint32_t s_handoffs = 0, s_goUs = 0, s_goMaxUs = 0, s_waited = 0, s_wakeUs = 0, s_wakeMaxUs = 0, s_relockUs = 0;
+uint32_t s_relockMaxUs = 0, s_lateFrames = 0, s_lateUs = 0, s_lockTaken = 0, s_lockTakenUs = 0;
+// Display call starts after a serial part over the interval: their periods and the length of the calls before them.
+uint32_t s_periods = 0, s_periodUs = 0, s_periodCallUs = 0;
+// Set from the end of a frame's first wait for the display call until the next display call starts: parts outside a
+// serial part (frames without a display call beside them) are not counted.
+bool s_serialArmed = false;
+uint32_t s_feWaits = 0, s_feWaitUs = 0, s_feWaitMaxUs = 0, s_feTimeouts = 0;
+// The serial part's loading pieces over the interval (game thread only): runs, their total and longest, holds.
+const char* const s_loadNames[LoadPieceCount] = { "activation", "service", "callbacks", "nongame" };
+uint32_t s_loadRuns[LoadPieceCount], s_loadUs[LoadPieceCount], s_loadMaxUs[LoadPieceCount], s_loadHolds[LoadPieceCount];
+// serial_detail: the deferred updates' callees over the interval and in the current frame, the frame's update count,
+// and the interval's frame whose callees took longest.
+const char* const s_deferredNames[DeferredPartCount] = {
+    "animscene", "animprops", "timestep", "ice", "bodies", "effects", "surfaces", "smackables", "animplayer",
+    "emitters", "vehicles", "fragments", "cameraai", "cameras" };
+uint32_t s_deferredParts[DeferredPartCount];
+uint32_t s_deferredFrame[DeferredPartCount];
+uint32_t s_deferredWorst[DeferredPartCount];
+uint32_t s_deferredFrames = 0, s_deferredUpdates = 0, s_deferredFrameUpdates = 0;
+uint32_t s_deferredWorstUs = 0, s_deferredWorstUpdates = 0;
+// serial_detail: functions inside the deferred updates over the interval (time and calls).
+const char* const s_vehicleNames[VehiclePartCount] = {
+    "parts", "buildmatrix", "steering", "tires", "tireworld", "tirefx", "tireskids", "roadnoise", "body", "engine",
+    "rendermatrix", "effects", "acideffects", "particlehits", "cameramovers" };
+uint32_t s_vehicleUs[VehiclePartCount];
+uint32_t s_vehicleCalls[VehiclePartCount];
+
 struct DisplayRecord
 {
     uint32_t total = 0;
@@ -117,11 +174,16 @@ struct GameRecord
 {
     uint32_t total = 0;
     uint32_t parts[GamePartCount] = {};
+    uint32_t steps = 0;
+    uint32_t earlySite = 0;
 };
 
-// The current frame's parts (each array written by its own thread).
+// The current frame's parts (each array written by its own thread), sim steps and first early barrier.
 uint32_t s_display[DisplayPartCount];
 uint32_t s_game[GamePartCount];
+uint32_t s_steps = 0;
+uint32_t s_frameEarlySite = 0;
+uint32_t s_frameEarlyUs = 0;
 
 // The interval's counts and worst frames; the display side under the lock.
 pf::LwMutex s_lock("frame_phases");
@@ -163,6 +225,124 @@ double ms(uint32_t us)
     return double(us) / 1000.0;
 }
 
+// Game thread: the serial part's line (per frame: total, frames with an early barrier, max, parts, barriers passed in
+// its regions by site, front end waits of display_frontend).
+void logSerial(char* text, size_t size)
+{
+    uint32_t feWaits, feWaitUs, feWaitMaxUs, feTimeouts;
+    {
+        pf::LwLockGuard guard(s_lock);
+        feWaits = s_feWaits;
+        feWaitUs = s_feWaitUs;
+        feWaitMaxUs = s_feWaitMaxUs;
+        feTimeouts = s_feTimeouts;
+        s_feWaits = s_feWaitUs = s_feWaitMaxUs = s_feTimeouts = 0;
+    }
+    size_t length = 0;
+    if (s_serialFrames)
+    {
+        const uint32_t clean = s_serialFrames - s_serialEarlyFrames;
+        appendf(text, size, length, "perf: serial %u frames: %.2f ms/frame (without early barriers %.2f, %u with "
+                "%.2f), max %.1f =", unsigned(s_serialFrames), ms(s_serialUs) / s_serialFrames,
+                clean ? ms(s_serialUs - s_serialEarlyUs) / clean : 0.0, unsigned(s_serialEarlyFrames),
+                s_serialEarlyFrames ? ms(s_serialEarlyUs) / s_serialEarlyFrames : 0.0, ms(s_serialMaxUs));
+        for (int p = 0; p < SerialPartCount; ++p)
+            appendf(text, size, length, " %s %.2f", s_serialNames[p], ms(s_serialParts[p]) / s_serialFrames);
+    }
+    for (int r = RegionPost; r < RegionCount; ++r)
+    {
+        for (int n = 0; n < 6; ++n)
+        {
+            int best = -1;
+            for (int i = 0; i < RegionSites; ++i)
+            {
+                if (s_regionCount[r][i] && (best < 0 || s_regionCount[r][i] > s_regionCount[r][best]))
+                    best = i;
+            }
+            if (best < 0)
+                break;
+            appendf(text, size, length, "%s 0x%08x %u", n ? "," : (r == RegionPost ? " | barriers passed: post" :
+                    " | barriers passed: frontend"), unsigned(s_regionSite[r][best]),
+                    unsigned(s_regionCount[r][best]));
+            s_regionCount[r][best] = 0;
+        }
+        std::fill(s_regionSite[r], s_regionSite[r] + RegionSites, 0u);
+        std::fill(s_regionCount[r], s_regionCount[r] + RegionSites, 0u);
+    }
+    if (feWaits || feTimeouts)
+        appendf(text, size, length, " | front end waits %u in %.1f ms (max %.2f), %u ran out", unsigned(feWaits),
+                ms(feWaitUs), ms(feWaitMaxUs), unsigned(feTimeouts));
+    if (s_handoffs)
+    {
+        uint32_t copyWaits, copyWaitUs;
+        sections::takeCopyWaits(copyWaits, copyWaitUs);
+        appendf(text, size, length, " | handoff %u: go %.2f ms (max %.2f), waited %u: wake %.2f (max %.2f) relock %.2f "
+                "(max %.2f, lock taken %u: %.2f), late %u by %.2f ms, copy waits %u in %.2f ms", unsigned(s_handoffs),
+                ms(s_goUs) / s_handoffs, ms(s_goMaxUs), unsigned(s_waited), s_waited ? ms(s_wakeUs) / s_waited : 0.0,
+                ms(s_wakeMaxUs), ms(s_relockUs) / s_handoffs, ms(s_relockMaxUs), unsigned(s_lockTaken),
+                s_lockTaken ? ms(s_lockTakenUs) / s_lockTaken : 0.0, unsigned(s_lateFrames),
+                s_lateFrames ? ms(s_lateUs) / s_lateFrames : 0.0, unsigned(copyWaits), ms(copyWaitUs));
+        // Per frame over the interval: period = call + go + wake + relock + late + serial (+ rest, unaccounted).
+        if (s_periods)
+        {
+            const double period = ms(s_periodUs) / s_periods;
+            const double call = ms(s_periodCallUs) / s_periods;
+            const double go = ms(s_goUs) / s_handoffs;
+            const double wake = ms(s_wakeUs) / s_handoffs;
+            const double relock = ms(s_relockUs) / s_handoffs;
+            const double late = ms(s_lateUs) / s_handoffs;
+            const double serialMs = s_serialFrames ? ms(s_serialUs) / s_serialFrames : 0.0;
+            appendf(text, size, length, "; period %.2f = call %.2f + go %.2f + wake %.2f + relock %.2f + late %.2f + "
+                    "serial %.2f + rest %.2f", period, call, go, wake, relock, late, serialMs,
+                    period - call - go - wake - relock - late - serialMs);
+        }
+        s_handoffs = s_goUs = s_goMaxUs = s_waited = s_wakeUs = s_wakeMaxUs = s_relockUs = s_relockMaxUs = 0;
+        s_lateFrames = s_lateUs = s_lockTaken = s_lockTakenUs = 0;
+        s_periods = s_periodUs = s_periodCallUs = 0;
+    }
+    bool loadShown = false;
+    for (int p = 0; p < LoadPieceCount; ++p)
+    {
+        if (!s_loadRuns[p] && !s_loadHolds[p])
+            continue;
+        appendf(text, size, length, "%s %s %u in %.1f ms (max %.1f)", loadShown ? "," : " | loading:", s_loadNames[p],
+                unsigned(s_loadRuns[p]), ms(s_loadUs[p]), ms(s_loadMaxUs[p]));
+        if (s_loadHolds[p])
+            appendf(text, size, length, " held %u", unsigned(s_loadHolds[p]));
+        loadShown = true;
+    }
+    std::fill(s_loadRuns, s_loadRuns + LoadPieceCount, 0u);
+    std::fill(s_loadUs, s_loadUs + LoadPieceCount, 0u);
+    std::fill(s_loadMaxUs, s_loadMaxUs + LoadPieceCount, 0u);
+    std::fill(s_loadHolds, s_loadHolds + LoadPieceCount, 0u);
+    s_serialFrames = s_serialUs = s_serialEarlyFrames = s_serialEarlyUs = s_serialMaxUs = 0;
+    std::fill(s_serialParts, s_serialParts + SerialPartCount, 0u);
+    if (length)
+        pf::logInfo("%s", text);
+    if (!s_deferredFrames)
+        return;
+    length = 0;
+    appendf(text, size, length, "perf: deferred %u frames, %.2f updates/frame:", unsigned(s_deferredFrames),
+            double(s_deferredUpdates) / s_deferredFrames);
+    for (int p = 0; p < DeferredPartCount; ++p)
+        appendf(text, size, length, " %s %.2f", s_deferredNames[p], ms(s_deferredParts[p]) / s_deferredFrames);
+    appendf(text, size, length, " | max %.2f (%u updates) =", ms(s_deferredWorstUs), unsigned(s_deferredWorstUpdates));
+    for (int p = 0; p < DeferredPartCount; ++p)
+        appendf(text, size, length, " %s %.2f", s_deferredNames[p], ms(s_deferredWorst[p]));
+    pf::logInfo("%s", text);
+    length = 0;
+    appendf(text, size, length, "perf: vehicle parts %u frames (ms/calls per frame):", unsigned(s_deferredFrames));
+    for (int p = 0; p < VehiclePartCount; ++p)
+        appendf(text, size, length, " %s %.2f/%.1f", s_vehicleNames[p], ms(s_vehicleUs[p]) / s_deferredFrames,
+                double(s_vehicleCalls[p]) / s_deferredFrames);
+    pf::logInfo("%s", text);
+    std::fill(s_vehicleUs, s_vehicleUs + VehiclePartCount, 0u);
+    std::fill(s_vehicleCalls, s_vehicleCalls + VehiclePartCount, 0u);
+    s_deferredFrames = s_deferredUpdates = s_deferredWorstUs = s_deferredWorstUpdates = 0;
+    std::fill(s_deferredParts, s_deferredParts + DeferredPartCount, 0u);
+    std::fill(s_deferredWorst, s_deferredWorst + DeferredPartCount, 0u);
+}
+
 // Game thread: one line per interval.
 void logLine()
 {
@@ -176,7 +356,7 @@ void logLine()
         s_displayFrames = s_displaySlow = 0;
         std::fill(s_displayWorst, s_displayWorst + Worst, DisplayRecord());
     }
-    char text[1000];
+    char text[1600];
     size_t length = 0;
     appendf(text, sizeof(text), length, "perf: slow frames: display %u of %u, game %u of %u |", displaySlow,
             displayFrames, s_gameSlow, s_gameFrames);
@@ -211,7 +391,10 @@ void logLine()
         if (!r.total)
             break;
         uint32_t counted = 0;
-        appendf(text, sizeof(text), length, " game %.1f =", ms(r.total));
+        appendf(text, sizeof(text), length, " game %.1f (%u steps", ms(r.total), unsigned(r.steps));
+        if (r.earlySite)
+            appendf(text, sizeof(text), length, ", early 0x%08x", unsigned(r.earlySite));
+        appendf(text, sizeof(text), length, ") =");
         for (int p = 0; p < GamePartCount; ++p)
         {
             if (!nested(p))
@@ -221,6 +404,33 @@ void logLine()
         }
         appendf(text, sizeof(text), length, " rest %.1f;", ms(r.total > counted ? r.total - counted : 0));
     }
+    appendf(text, sizeof(text), length, " | steps per frame:");
+    for (int s = 0; s < StepBuckets; ++s)
+    {
+        if (s_stepFrames[s])
+            appendf(text, sizeof(text), length, " %d%s %u", s, s == StepBuckets - 1 ? "+" : "", unsigned(s_stepFrames[s]));
+    }
+    std::fill(s_stepFrames, s_stepFrames + StepBuckets, 0u);
+    appendf(text, sizeof(text), length, " | early barriers in %u frames, %.1f ms waited", unsigned(s_earlyFrames),
+            ms(s_earlyFrameUs));
+    for (int n = 0; n < 5; ++n)
+    {
+        int best = -1;
+        for (int i = 0; i < EarlySites; ++i)
+        {
+            if (s_earlyCount[i] && (best < 0 || s_earlyUs[i] > s_earlyUs[best]))
+                best = i;
+        }
+        if (best < 0)
+            break;
+        appendf(text, sizeof(text), length, "%s 0x%08x %u in %.1f ms", n ? "," : ":", unsigned(s_earlySite[best]),
+                unsigned(s_earlyCount[best]), ms(s_earlyUs[best]));
+        s_earlyCount[best] = 0;
+    }
+    std::fill(s_earlySite, s_earlySite + EarlySites, 0u);
+    std::fill(s_earlyCount, s_earlyCount + EarlySites, 0u);
+    std::fill(s_earlyUs, s_earlyUs + EarlySites, 0u);
+    s_earlyFrames = s_earlyFrameUs = 0;
     pf::logInfo("%s", text);
     // The chunk ids that took longest to load over the interval.
     length = 0;
@@ -285,6 +495,7 @@ void logLine()
     }
     if (length)
         pf::logInfo("%s", text);
+    logSerial(text, sizeof(text));
     s_gameFrames = s_gameSlow = 0;
     std::fill(s_gameWorst, s_gameWorst + Worst, GameRecord());
 }
@@ -352,6 +563,17 @@ void gameDone(uint32_t microseconds)
     record.total = microseconds;
     std::copy(s_game, s_game + GamePartCount, record.parts);
     std::fill(s_game, s_game + GamePartCount, 0u);
+    record.steps = s_steps;
+    record.earlySite = s_frameEarlySite;
+    ++s_stepFrames[std::min<uint32_t>(s_steps, StepBuckets - 1)];
+    if (s_frameEarlySite)
+    {
+        ++s_earlyFrames;
+        s_earlyFrameUs += s_frameEarlyUs;
+    }
+    s_steps = 0;
+    s_frameEarlySite = 0;
+    s_frameEarlyUs = 0;
     ++s_gameFrames;
     if (microseconds > SlowUs)
     {
@@ -385,6 +607,177 @@ void gameDevice(const char* shim, uint32_t microseconds)
     }
 }
 
+void earlyBarrier(uint32_t site, uint32_t microseconds)
+{
+    if (!pf::perf::enabled())
+        return;
+    if (!s_frameEarlySite)
+        s_frameEarlySite = site;
+    s_frameEarlyUs += microseconds;
+    for (int i = 0; i < EarlySites; ++i)
+    {
+        if (s_earlySite[i] == site || !s_earlyCount[i])
+        {
+            if (!s_earlyCount[i])
+                s_earlyUs[i] = 0;
+            s_earlySite[i] = site;
+            s_earlyUs[i] += microseconds;
+            ++s_earlyCount[i];
+            return;
+        }
+    }
+}
+
+void serialArm()
+{
+    s_serialArmed = pf::perf::enabled();
+}
+
+void serial(SerialPart part, uint32_t microseconds)
+{
+    if (s_serialArmed)
+        s_serialParts[part] += microseconds;
+}
+
+void serialTotal(uint32_t microseconds, bool early)
+{
+    if (!s_serialArmed)
+        return;
+    s_serialArmed = false;
+    ++s_serialFrames;
+    s_serialUs += microseconds;
+    s_serialMaxUs = std::max(s_serialMaxUs, microseconds);
+    if (early)
+    {
+        ++s_serialEarlyFrames;
+        s_serialEarlyUs += microseconds;
+    }
+    if (!s_deferredFrameUpdates)
+        return;
+    uint32_t frameUs = 0;
+    for (int p = 0; p < DeferredPartCount; ++p)
+    {
+        s_deferredParts[p] += s_deferredFrame[p];
+        frameUs += s_deferredFrame[p];
+    }
+    ++s_deferredFrames;
+    s_deferredUpdates += s_deferredFrameUpdates;
+    if (frameUs >= s_deferredWorstUs)
+    {
+        s_deferredWorstUs = frameUs;
+        s_deferredWorstUpdates = s_deferredFrameUpdates;
+        std::copy(s_deferredFrame, s_deferredFrame + DeferredPartCount, s_deferredWorst);
+    }
+    std::fill(s_deferredFrame, s_deferredFrame + DeferredPartCount, 0u);
+    s_deferredFrameUpdates = 0;
+}
+
+void deferred(DeferredPart part, uint32_t microseconds)
+{
+    if (s_serialArmed)
+        s_deferredFrame[part] += microseconds;
+}
+
+void vehiclePart(VehiclePart part, uint32_t microseconds)
+{
+    if (!s_serialArmed)
+        return;
+    s_vehicleUs[part] += microseconds;
+    ++s_vehicleCalls[part];
+}
+
+void deferredUpdate()
+{
+    if (s_serialArmed)
+        ++s_deferredFrameUpdates;
+}
+
+void handoff(uint32_t goUs, uint32_t doneAt, uint32_t waitAt, uint32_t wokeAt, uint32_t lockedAt, bool lockTaken)
+{
+    ++s_handoffs;
+    s_goUs += goUs;
+    s_goMaxUs = std::max(s_goMaxUs, goUs);
+    const uint32_t relock = lockedAt - wokeAt;
+    s_relockUs += relock;
+    s_relockMaxUs = std::max(s_relockMaxUs, relock);
+    if (lockTaken)
+    {
+        ++s_lockTaken;
+        s_lockTakenUs += relock;
+    }
+    // Signed: the call ended before the wait began (the game thread was the later one).
+    if (int32_t(waitAt - doneAt) >= 0)
+    {
+        ++s_lateFrames;
+        s_lateUs += waitAt - doneAt;
+        return;
+    }
+    const uint32_t wake = int32_t(wokeAt - doneAt) > 0 ? wokeAt - doneAt : 0;
+    ++s_waited;
+    s_wakeUs += wake;
+    s_wakeMaxUs = std::max(s_wakeMaxUs, wake);
+}
+
+void period(uint32_t periodUs, uint32_t callUs)
+{
+    ++s_periods;
+    s_periodUs += periodUs;
+    s_periodCallUs += callUs;
+}
+
+void serialBarrier(SerialRegion region, uint32_t site)
+{
+    if (!pf::perf::enabled() || region <= RegionNone || region >= RegionCount)
+        return;
+    for (int i = 0; i < RegionSites; ++i)
+    {
+        if (s_regionSite[region][i] == site || !s_regionCount[region][i])
+        {
+            s_regionSite[region][i] = site;
+            ++s_regionCount[region][i];
+            return;
+        }
+    }
+}
+
+void firstFlushEnd()
+{
+    s_flushEndUs = pf::perf::enabled() ? pf::perf::now() : 0;
+}
+
+void frontEndEntry()
+{
+    if (s_flushEndUs && pf::perf::enabled())
+        serial(SerialPost, pf::perf::now() - s_flushEndUs);
+    s_flushEndUs = 0;
+}
+
+void frontEndWait(uint32_t microseconds, bool timedOut)
+{
+    if (!pf::perf::enabled())
+        return;
+    pf::LwLockGuard guard(s_lock);
+    ++s_feWaits;
+    s_feWaitUs += microseconds;
+    s_feWaitMaxUs = std::max(s_feWaitMaxUs, microseconds);
+    s_feTimeouts += timedOut;
+}
+
+void loadPiece(LoadPiece piece, uint32_t microseconds)
+{
+    if (!pf::perf::enabled() || piece >= LoadPieceCount)
+        return;
+    ++s_loadRuns[piece];
+    s_loadUs[piece] += microseconds;
+    s_loadMaxUs[piece] = std::max(s_loadMaxUs[piece], microseconds);
+}
+
+void loadHeld(LoadPiece piece)
+{
+    if (pf::perf::enabled() && piece < LoadPieceCount)
+        ++s_loadHolds[piece];
+}
+
 void sim(uint32_t microseconds) { addGame(Sim, microseconds); }
 void updates(uint32_t microseconds) { addGame(Updates, microseconds); }
 void barrier(uint32_t microseconds) { addGame(Barrier, microseconds); }
@@ -399,6 +792,21 @@ namespace native
 #define NFSC_DISPLAY_TIMED(address, part)                                                       \
     void sub_##address(win32::WinApplication* app, x86::CPU& cpu)                               \
     {                                                                                           \
+        if (!pf::perf::enabled())                                                               \
+        {                                                                                       \
+            sub_##address##_guest(app, cpu);                                                    \
+            return;                                                                             \
+        }                                                                                       \
+        const uint32_t start = pf::perf::now();                                                 \
+        sub_##address##_guest(app, cpu);                                                        \
+        phases::addDisplay(phases::part, pf::perf::now() - start);                              \
+    }
+
+// A display pass, also tagged for fx_profile.
+#define NFSC_DISPLAY_PASS(address, part, pass)                                                  \
+    void sub_##address(win32::WinApplication* app, x86::CPU& cpu)                               \
+    {                                                                                           \
+        const pf::layers::PassScope tag(pf::layers::pass);                                      \
         if (!pf::perf::enabled())                                                               \
         {                                                                                       \
             sub_##address##_guest(app, cpu);                                                    \
@@ -425,13 +833,26 @@ namespace native
 // The 3D frame and its passes: road reflection, a car environment map face, mirror/PIP views, the motion blur depth
 // pass, the main view, the post chain; the front end/HUD layer.
 NFSC_DISPLAY_TIMED(72eba0, Frame3d)
-NFSC_DISPLAY_TIMED(72e0f0, Reflection)
-NFSC_DISPLAY_TIMED(72e460, EnvFace)
-NFSC_DISPLAY_TIMED(72e350, Mirror)
-NFSC_DISPLAY_TIMED(7275a0, Depth)
-NFSC_DISPLAY_TIMED(72e5b0, MainView)
-NFSC_DISPLAY_TIMED(729770, Post)
-NFSC_DISPLAY_TIMED(730cb0, Hud)
+NFSC_DISPLAY_PASS(72e0f0, Reflection, PassReflection)
+NFSC_DISPLAY_PASS(72e460, EnvFace, PassEnvmap)
+NFSC_DISPLAY_PASS(72e350, Mirror, PassMirror)
+NFSC_DISPLAY_PASS(7275a0, Depth, PassDepth)
+NFSC_DISPLAY_PASS(72e5b0, MainView, PassMain)
+NFSC_DISPLAY_PASS(729770, Post, PassPost)
+// The front end/HUD layer; with display_frontend after MainLoop's FEManager::Update of the call's frame.
+void sub_730cb0(win32::WinApplication* app, x86::CPU& cpu)
+{
+    const pf::layers::PassScope tag(pf::layers::PassHud);
+    display::waitFrontEnd(cpu);
+    if (!pf::perf::enabled())
+    {
+        sub_730cb0_guest(app, cpu);
+        return;
+    }
+    const uint32_t start = pf::perf::now();
+    sub_730cb0_guest(app, cpu);
+    phases::addDisplay(phases::Hud, pf::perf::now() - start);
+}
 // GrandSceneryCullInfo::StuffScenery (native or translated, scenery.cpp), WorldModel::Render, the draw list sort,
 // Render::PreDisplay, two set-up calls of the 3D frame, the HUD layer's 2D call and its two light flare pool calls.
 void sub_79afa0(win32::WinApplication* app, x86::CPU& cpu)
@@ -463,7 +884,11 @@ NFSC_GAME_TIMED(6adcc0, FileService)
 // CheckQueuedFileCallbacks: after the display overlap's barrier when a finished file's callback runs.
 void sub_6b4760(win32::WinApplication* app, x86::CPU& cpu)
 {
-    overlap::beforeQueuedFileCallbacks(app, cpu);
+    if (overlap::beforeQueuedFileCallbacks(app, cpu))
+    {
+        cpu.esp += 4;
+        return;
+    }
     if (!pf::perf::enabled())
     {
         sub_6b4760_guest(app, cpu);
@@ -551,7 +976,15 @@ void sub_699320(win32::WinApplication* app, x86::CPU& cpu)
     phases::addChunk(id, spent);
 }
 
+// The start of one 60 Hz sim step (the step event's body posts the step's own events), counted per frame.
+void sub_76ada0(win32::WinApplication* app, x86::CPU& cpu)
+{
+    ++phases::s_steps;
+    sub_76ada0_guest(app, cpu);
+}
+
 #undef NFSC_DISPLAY_TIMED
+#undef NFSC_DISPLAY_PASS
 #undef NFSC_GAME_TIMED
 
 }

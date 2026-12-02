@@ -9,9 +9,12 @@
 #include <lib/heap.h>
 #include <lib/teb.h>
 #include <nfsc_layout.h>
+#include <platform/config.h>
+#include <platform/layers.h>
 #include <platform/log.h>
 #include <platform/sync.h>
 #include <recomp.h>
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <cstddef>
@@ -1278,6 +1281,110 @@ void _CItanh(WinApplication* app, x86::CPU& cpu, Cdecl)
     pushResult(cpu, domainChecked(app, cpu, x, std::tanh(x), false));
 }
 
+namespace
+{
+
+// pow_memo: results of the power function by the bits of its operands and the FPSCR's rounding and flush controls,
+// shared by all threads. An entry is written by one thread at a time (an odd version while it writes); a reader takes
+// it only when the version is even and unchanged around its reads. Only finite results are kept: those calls set no
+// errno.
+class PowMemo
+{
+public:
+    static bool enabled()
+    {
+        static const bool s_on = pf::Config::getBool("pow_memo", false);
+        return s_on;
+    }
+
+    static uint32_t controls()
+    {
+#if defined(__arm__)
+        uint32_t fpscr;
+        __asm__ volatile("vmrs %0, fpscr" : "=r"(fpscr));
+        return fpscr & 0x03c00000u;
+#else
+        return 0;
+#endif
+    }
+
+    bool find(double x, double y, uint32_t mode, double& result) const
+    {
+        uint32_t key[5];
+        keyOf(x, y, mode, key);
+        const Entry& e = m_entries[slot(key)];
+        const uint32_t version = e.version.load(std::memory_order_acquire);
+        if (version & 1)
+            return false;
+        uint32_t words[7];
+        for (int i = 0; i < 7; ++i)
+            words[i] = e.words[i].load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (e.version.load(std::memory_order_relaxed) != version || !version)
+            return false;
+        for (int i = 0; i < 5; ++i)
+        {
+            if (words[i] != key[i])
+                return false;
+        }
+        const uint64_t bits = uint64_t(words[5]) | uint64_t(words[6]) << 32;
+        std::memcpy(&result, &bits, 8);
+        return true;
+    }
+
+    void store(double x, double y, uint32_t mode, double result)
+    {
+        uint32_t key[5];
+        keyOf(x, y, mode, key);
+        Entry& e = m_entries[slot(key)];
+        uint32_t version = e.version.load(std::memory_order_relaxed);
+        if ((version & 1) || !e.version.compare_exchange_strong(version, version + 1, std::memory_order_acquire))
+            return;
+        std::atomic_thread_fence(std::memory_order_release);
+        uint64_t bits;
+        std::memcpy(&bits, &result, 8);
+        for (int i = 0; i < 5; ++i)
+            e.words[i].store(key[i], std::memory_order_relaxed);
+        e.words[5].store(uint32_t(bits), std::memory_order_relaxed);
+        e.words[6].store(uint32_t(bits >> 32), std::memory_order_relaxed);
+        e.version.store(version + 2, std::memory_order_release);
+    }
+
+private:
+    enum { Slots = 1024 };
+
+    struct Entry
+    {
+        std::atomic<uint32_t> version{0};
+        std::atomic<uint32_t> words[7];     // x, y (low, high words), controls, result (low, high)
+    };
+
+    static void keyOf(double x, double y, uint32_t mode, uint32_t key[5])
+    {
+        uint64_t a, b;
+        std::memcpy(&a, &x, 8);
+        std::memcpy(&b, &y, 8);
+        key[0] = uint32_t(a);
+        key[1] = uint32_t(a >> 32);
+        key[2] = uint32_t(b);
+        key[3] = uint32_t(b >> 32);
+        key[4] = mode;
+    }
+
+    static uint32_t slot(const uint32_t key[5])
+    {
+        uint32_t h = (key[0] ^ key[1] * 0x9e3779b1u) * 0x85ebca6bu;
+        h ^= (key[2] ^ key[3] * 0xc2b2ae35u) * 0x27d4eb2fu;
+        return (h ^ h >> 15) & (Slots - 1);
+    }
+
+    Entry m_entries[Slots];
+};
+
+PowMemo s_powMemo;
+
+}
+
 // pow(st1, st0): a negative base with a non-integral exponent, and 0 to a negative power, are domain errors.
 void _CIpow(WinApplication* app, x86::CPU& cpu, Cdecl)
 {
@@ -1292,6 +1399,23 @@ void _CIpow(WinApplication* app, x86::CPU& cpu, Cdecl)
     {
         setErrno(app, cpu, ErrDom);
         result = x == 0 ? HUGE_VAL : indefinite();
+    }
+    else if (PowMemo::enabled())
+    {
+        pf::layers::count(pf::layers::CountPowCalls);
+        const uint32_t mode = PowMemo::controls();
+        if (s_powMemo.find(x, y, mode, result))
+        {
+            pf::layers::count(pf::layers::CountPowHits);
+        }
+        else
+        {
+            result = std::pow(x, y);
+            if (std::isinf(result) && std::isfinite(x) && std::isfinite(y))
+                setErrno(app, cpu, ErrRange);
+            else if (std::isfinite(result))
+                s_powMemo.store(x, y, mode, result);
+        }
     }
     else
     {

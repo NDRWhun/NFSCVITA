@@ -47,6 +47,9 @@ public:
     static x86::reg32 registerHostThread();
     // Stops and joins every guest thread, with or without a handle.
     static void terminateAll();
+    // Guest threads whose host thread is not joined yet, and thread states kept by a handle or a host thread.
+    static int liveCount();
+    static int stateCount();
 
 private:
     struct Shared;
@@ -73,7 +76,7 @@ private:
         x86::reg32        m_threadId;
         std::atomic<int>  m_priority;
         std::atomic<bool> m_stop;       // set before a thread that has not started is released
-        std::atomic<bool> m_finished;   // the host thread has returned from run
+        std::atomic<bool> m_finished;   // set before m_ended; the host thread returns from run right after
         bool              m_lockFree;   // runs guest code without the execution lock (scheduler::setLockFree)
         pf::Semaphore*    m_semaphore;
         pf::Thread*       m_thread;

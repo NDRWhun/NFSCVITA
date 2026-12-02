@@ -961,14 +961,23 @@ HRESULT Query::GetData(WinApplication* app, x86::CPU& cpu, x86::reg32 data, DWOR
     if (!done && (flags & D3DGETDATA_FLUSH))
     {
         const uint32_t submitted = m_device->submittedFrame();
+        const uint32_t waited = frame < submitted ? frame : submitted;
         pf::perf::blocking(pf::perf::BlockGpu);
         const uint32_t start = pf::perf::enabled() ? pf::perf::now() : 0;
         app->unlockContext(cpu);
-        gpu().waitFrame(frame < submitted ? frame : submitted);
+        gpu().waitFrame(waited);
+        const uint32_t end = pf::perf::enabled() ? pf::perf::now() : 0;
         app->lockContext(cpu);
         if (pf::perf::enabled())
+        {
             pf::perf::displayWait(pf::perf::DisplayGpu, pf::perf::now() - start);
+            pf::perf::queryWait(waited, start, end);
+        }
         done = true;
+    }
+    else if (done && m_type == EventQuery && pf::perf::enabled())
+    {
+        pf::perf::queryDone();
     }
     if (!done)
         return S_FALSE;

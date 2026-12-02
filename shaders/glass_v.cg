@@ -1,7 +1,14 @@
 // Car glass (shader 2, vs_2_0). Registers: WorldViewProj c0-c3, cmWorldMat c4-c7, cvFogValue c8, cfFogEnable c9,
 // cvVertexPowerBrightness c10, cvLocalEyePos c11. Outputs: the texture coordinate, the reflection vector built from
 // the world matrix columns, the normal, the world position, the vertex colour raised to the power and scaled, and the
-// vertex fog factor (with the normal).
+// vertex fog factor (with the normal). GPU: c0-c3 hold the world matrix, read for cmWorldMat too; the clip position and
+// the eye position come from it (transform.h).
+
+#ifdef GPU
+#include "transform.h"
+#else
+#define BLOCK
+#endif
 
 // The lit instruction's z: x > 0 and y > 0 ? y^w (w clamped to +-127.9961) : 0.
 float litZ(float x, float y, float w)
@@ -20,7 +27,7 @@ void main(
     float4 aNormal,
     float4 aColor,
     float4 aTex0,
-    uniform float4 uC[12],
+    uniform float4 uC[12] BLOCK,
     float4 out vPosition : POSITION,
     float4 out vColor : COLOR0,
     float2 out vTex0 : TEXCOORD0,
@@ -29,6 +36,16 @@ void main(
     float3 out vTex3 : TEXCOORD3)
 {
     float4 color = aColor.zyxw;
+#ifdef GPU
+    float4 gw[4] = { uC[0], uC[1], uC[2], uC[3] };
+    vPosition = gtClip(aPosition, gw);
+    float z = vPosition.z;
+
+    float3 a = normalize(float3(gw[0].x, gw[2].x, gw[1].x));
+    float3 b = float3(gw[0].y, gw[2].y, gw[1].y);
+    float3 n = rsqrt(dot(aNormal, aNormal)) * aNormal.xyz;
+    float3 e = normalize(-aPosition.xyz + gtEye(gw));
+#else
     float z = dot(aPosition, uC[2]);
     vPosition = float4(dot(aPosition, uC[0]), dot(aPosition, uC[1]), z, dot(aPosition, uC[3]));
 
@@ -36,12 +53,17 @@ void main(
     float3 b = float3(uC[4].y, uC[6].y, uC[5].y);
     float3 n = rsqrt(dot(aNormal, aNormal)) * aNormal.xyz;
     float3 e = normalize(-aPosition.xyz + uC[11].xyz);
+#endif
     float ne2 = dot(n, e) + dot(n, e);
     b = rsqrt(dot(b, b)) * b;
     float3 r = e * -ne2 + n;
     float3 c = a.zxy * b.yzx - a.yzx * b.zxy;
     vTex1 = c * r.z + (a * r.x + b * r.y);
+#ifdef GPU
+    vTex3 = gtWorld(aPosition, gw);
+#else
     vTex3 = float3(dot(uC[4], aPosition), dot(uC[5], aPosition), dot(uC[6], aPosition));
+#endif
 
     float f = min(max((-z + uC[8].x) * uC[8].y, 0.0), 1.0);
     float g = -f + 1.0;

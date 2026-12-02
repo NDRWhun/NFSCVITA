@@ -2,6 +2,7 @@
 #include <lib/memmap.h>
 #include <lib/mutex.h>
 #include <platform/log.h>
+#include <platform/watchdog.h>
 #include <nfsc_layout.h>
 #include <psp2/kernel/sysmem.h>
 #include <cstdlib>
@@ -135,6 +136,12 @@ void MemMap::logInUse()
     const x86::reg32 used = s_usedBlocks;
     s_lock->unlock();
     logUse("in use", used, 0);
+}
+
+void MemMap::watchInUse()
+{
+    const x86::reg32 used = *static_cast<volatile x86::reg32*>(&s_usedBlocks);
+    pf::watchdog::line("watchdog: guest memory in use %u MB of %u MB", used / 256, s_simulatedMemory >> 20);
 }
 
 MemMap::MemMap(x86::reg32 size)

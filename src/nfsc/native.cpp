@@ -6,6 +6,7 @@
 #include "census.h"
 #include "display.h"
 #include "framephases.h"
+#include "pools.h"
 
 #include <lib/winapp.h>
 #include <platform/config.h>
@@ -185,7 +186,7 @@ void sub_43c670(win32::WinApplication* app, x86::CPU& cpu)
 }
 
 // MainLoop: the census frame start, the end of an audio update running beside it (audio_parallel=1), the guest frame,
-// the overlapped display call it took, then the benchmark's state check.
+// the overlapped display call it took, then the benchmark's state check and the memory line of a game flow change.
 void sub_6b7930(win32::WinApplication* app, x86::CPU& cpu)
 {
     census::frameStart();
@@ -197,6 +198,7 @@ void sub_6b7930(win32::WinApplication* app, x86::CPU& cpu)
     bench::sample(bench::SeriesGame, busy);
     phases::gameDone(busy);
     bench::frame();
+    pools::frame();
 }
 
 // memcpy of the movie and audio libraries (cdecl: destination, source, count): returns eax = destination + count,

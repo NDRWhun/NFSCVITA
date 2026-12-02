@@ -13,7 +13,7 @@ namespace pf
 namespace
 {
 
-const int MaxEntries = 32;
+const int MaxEntries = 128;
 const int MaxKey     = 32;
 const int MaxValue   = 64;
 const int MaxLine    = 256;

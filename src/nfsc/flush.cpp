@@ -5,17 +5,23 @@
 // the effect switches (0x723600, the classes' Start methods except the road reflection and water ones,
 // EndPass/End); native_flush=0, native_material=0, native_parts=0 and native_switch=0 turn them off. The vertex
 // buffer setter, other texture animations and those two Start methods still run translated code. With
-// native_uniforms the effect runs that allow it draw through the native renderer's pass tables (d3d9_native.h). In
+// native_uniforms or draw_record the effect runs that allow it draw through the native renderer's pass tables
+// (d3d9_native.h), as finished or compact draws. In
 // the render check build (NFSC_RENDER_CHECK) the translated code draws, each native step is compared with its calls
 // and the native renderer shadows the runs, its draws compared on the render thread.
+
+#include "display.h"
 
 #include <lib/guest.h>
 #include <native.h>
 #include <platform/config.h>
+#include <platform/layers.h>
 #include <platform/log.h>
 #include <recomp.h>
 #include <winapi/d3d9_direct.h>
 #include <winapi/d3d9_native.h>
+
+#include <arm_neon.h>
 
 #include <algorithm>
 #include <cmath>
@@ -45,6 +51,7 @@ namespace
 namespace d3d9 = win32::d3d9;
 namespace direct = win32::d3d9::direct;
 namespace nr = win32::d3d9::native;
+namespace layers = pf::layers;
 typedef void (*GuestFunction)(win32::WinApplication*, x86::CPU&);
 
 // Guest data of the flush.
@@ -131,9 +138,58 @@ const float* floats(x86::reg32 address)
 
 // ---- Math as the guest computes it --------------------------------------------------------------------------------
 
+// Matrix products on the vector unit, unless flush_vector=0; set per flush, false while the rounding mode is not
+// round to nearest.
+bool s_vector = false;
+
+bool vectorEnabled()
+{
+    static int s_setting = -1;
+    if (s_setting < 0)
+        s_setting = pf::Config::getBool("flush_vector", true) ? 1 : 0;
+    if (!s_setting)
+        return false;
+    uint32_t fpscr;
+    __asm__ volatile("vmrs %0, fpscr" : "=r"(fpscr));
+    return (fpscr & 0x00c00000u) == 0;
+}
+
+// Every element of a and b is zero or of magnitude in [2^-50, 2^51): then each product and partial sum is zero or
+// a normal number, so the vector unit (subnormals flushed) rounds every step as the scalar unit does.
+bool vectorSafe(const float* a, const float* b)
+{
+    const uint32x4_t low = vdupq_n_u32(77), span = vdupq_n_u32(100), magnitude = vdupq_n_u32(0x7fffffffu);
+    uint32x4_t bad = vdupq_n_u32(0);
+    for (int k = 0; k < 8; ++k)
+    {
+        const uint32x4_t v = vandq_u32(vld1q_u32(reinterpret_cast<const uint32_t*>(k < 4 ? a : b) + 4 * (k & 3)),
+                                       magnitude);
+        const uint32x4_t outside = vcgtq_u32(vsubq_u32(vshrq_n_u32(v, 23), low), span);
+        bad = vorrq_u32(bad, vandq_u32(outside, vtstq_u32(v, v)));
+    }
+    const uint32x2_t folded = vorr_u32(vget_low_u32(bad), vget_high_u32(bad));
+    return (vget_lane_u32(folded, 0) | vget_lane_u32(folded, 1)) == 0;
+}
+
 // D3DXMatrixMultiply: out = a * b, single precision in its order.
 void multiply(const float* a, const float* b, float* out)
 {
+    if (s_vector && vectorSafe(a, b))
+    {
+        // Row i: ((a_i0 b_0 + a_i1 b_1) + a_i2 b_2) + a_i3 b_3, each product and sum rounded (no fused steps).
+        const float32x4_t b0 = vld1q_f32(b), b1 = vld1q_f32(b + 4), b2 = vld1q_f32(b + 8), b3 = vld1q_f32(b + 12);
+        float32x4_t rows[4];
+        for (int i = 0; i < 4; ++i)
+        {
+            float32x4_t r = vmulq_n_f32(b0, a[i * 4 + 0]);
+            r = vaddq_f32(r, vmulq_n_f32(b1, a[i * 4 + 1]));
+            r = vaddq_f32(r, vmulq_n_f32(b2, a[i * 4 + 2]));
+            rows[i] = vaddq_f32(r, vmulq_n_f32(b3, a[i * 4 + 3]));
+        }
+        for (int i = 0; i < 4; ++i)
+            vst1q_f32(out + 4 * i, rows[i]);
+        return;
+    }
     float r[16];
     for (int i = 0; i < 4; ++i)
         for (int j = 0; j < 4; ++j)
@@ -189,33 +245,58 @@ void rigidInverse(const float* m, float* out)
 
 // ---- Sinks: what a native step does ----------------------------------------------------------------------------
 
-// Performs the calls; during a native run the pass, state and draw calls go to the run.
+// Performs the calls; during a native run the pass, state and draw calls go to the run. tag: fx_profile tags the
+// layers (on the display thread).
 struct Exec
 {
     win32::WinApplication*  app;
     x86::CPU&               cpu;
     d3d9::Device*           device;
     nr::Run*                run = nullptr;
+    bool                    tag = false;
+
+    // The layer of a call to the run, or else to the effect or device.
+    layers::Layer pick(layers::Layer ofRun, layers::Layer otherwise) const { return run ? ofRun : otherwise; }
 
     x86::reg32 load(x86::reg32 address) { return rc::ld32(address); }
     void store(x86::reg32 address, x86::reg32 value) { rc::st32(address, value); }
     void matrix(x86::reg32 effect, x86::reg32 handle, const float* m, uint16_t = 0xffff)
     {
-        direct::setMatrix(app, cpu, effect, handle, m);
+        const layers::Scope scope(pick(layers::LayerRunSet, layers::LayerFxSet), tag);
+        if (!run || !run->setDirect(d3d9::lookup(effect), handle, m, true))
+        {
+            const layers::Scope effectScope(layers::LayerFxSet, tag);
+            direct::setMatrix(app, cpu, effect, handle, m);
+        }
     }
     void matrices(x86::reg32 effect, x86::reg32 handle, const float* m, uint32_t count)
     {
+        const layers::Scope scope(layers::LayerFxSet, tag);
         direct::setMatrixArray(app, cpu, effect, handle, m, count);
     }
     void vectors(x86::reg32 effect, x86::reg32 handle, const float* v, uint32_t count, uint16_t = 0xffff)
     {
-        direct::setVectorArray(app, cpu, effect, handle, v, count);
+        const layers::Scope scope(pick(layers::LayerRunSet, layers::LayerFxSet), tag);
+        if (!run || count != 1 || !run->setDirect(d3d9::lookup(effect), handle, v, false))
+        {
+            const layers::Scope effectScope(layers::LayerFxSet, tag);
+            direct::setVectorArray(app, cpu, effect, handle, v, count);
+        }
     }
-    void technique(x86::reg32 effect, x86::reg32 handle) { direct::setTechnique(app, cpu, effect, handle); }
-    uint32_t begin(x86::reg32 effect) { return run ? run->table()->passes : direct::begin(app, cpu, effect, 0); }
+    void technique(x86::reg32 effect, x86::reg32 handle)
+    {
+        const layers::Scope scope(layers::LayerFxBegin, tag);
+        direct::setTechnique(app, cpu, effect, handle);
+    }
+    uint32_t begin(x86::reg32 effect)
+    {
+        const layers::Scope scope(pick(layers::LayerRunBegin, layers::LayerFxBegin), tag);
+        return run ? run->table()->passes : direct::begin(app, cpu, effect, 0);
+    }
     void setPasses(x86::reg32 e, uint32_t passes) { rc::st32(e + 0x14, passes); }
     void beginPass(x86::reg32 effect, uint32_t pass)
     {
+        const layers::Scope scope(pick(layers::LayerRunBegin, layers::LayerFxBegin), tag);
         if (run)
             run->beginPass();
         else
@@ -223,11 +304,13 @@ struct Exec
     }
     void endPass(x86::reg32 effect)
     {
+        const layers::Scope scope(layers::LayerFxBegin, tag && !run);
         if (!run)
             direct::endPass(app, cpu, effect);
     }
     void end(x86::reg32 effect)
     {
+        const layers::Scope scope(pick(layers::LayerRunBegin, layers::LayerFxBegin), tag);
         if (run)
             run->end(app, cpu);
         else
@@ -235,24 +318,32 @@ struct Exec
     }
     void declaration(x86::reg32 declaration)
     {
+        const layers::Scope scope(layers::LayerDevState, tag);
         device->SetVertexDeclaration(app, cpu, static_cast<d3d9::VertexDeclaration*>(d3d9::lookup(declaration)));
     }
     // A guest function by address on a copy of the caller's state (thiscall, no arguments).
     void guestAt(x86::reg32 address, x86::reg32 self)
     {
+        const layers::Scope scope(layers::LayerFlushGuest, tag);
         x86::CPU copy = cpu;
         copy.ecx = self;
         native::callGuest(app, copy, address);
         if (copy.terminate)
             cpu.terminate = true;
     }
-    void scalar(x86::reg32 effect, x86::reg32 handle, float value) { direct::setFloat(app, cpu, effect, handle, value); }
+    void scalar(x86::reg32 effect, x86::reg32 handle, float value)
+    {
+        const layers::Scope scope(layers::LayerFxSet, tag);
+        direct::setFloat(app, cpu, effect, handle, value);
+    }
     void texture(x86::reg32 effect, x86::reg32 handle, x86::reg32 texture)
     {
+        const layers::Scope scope(layers::LayerFxSet, tag);
         direct::setTexture(app, cpu, effect, handle, texture);
     }
     void commit(x86::reg32 effect)
     {
+        const layers::Scope scope(pick(layers::LayerRunCommit, layers::LayerFxCommit), tag);
         if (run)
             run->commit();
         else
@@ -260,6 +351,7 @@ struct Exec
     }
     void renderState(uint32_t state, uint32_t value)
     {
+        const layers::Scope scope(pick(layers::LayerRunSet, layers::LayerDevState), tag);
         if (run)
             run->renderState(state, value);
         else
@@ -267,6 +359,7 @@ struct Exec
     }
     void samplerState(uint32_t sampler, uint32_t type, uint32_t value)
     {
+        const layers::Scope scope(pick(layers::LayerRunSet, layers::LayerDevState), tag);
         if (run)
             run->samplerState(sampler, type, value);
         else
@@ -274,10 +367,12 @@ struct Exec
     }
     void transform(uint32_t state, const float* m)
     {
+        const layers::Scope scope(layers::LayerDevState, tag);
         device->SetTransform(app, cpu, state, reinterpret_cast<const d3d9::D3DMATRIX*>(m));
     }
     void drawIndexed(uint32_t type, uint32_t vertices, uint32_t start, uint32_t count)
     {
+        const layers::Scope scope(pick(layers::LayerRunDraw, layers::LayerDevDraw), tag);
         if (run)
             run->drawIndexed(app, cpu, type, vertices, start, count);
         else
@@ -286,6 +381,7 @@ struct Exec
     // A translated function on a copy of the caller's state: this in ecx, arguments on the guest stack.
     void guest(GuestFunction function, x86::reg32 self, std::initializer_list<x86::reg32> args)
     {
+        const layers::Scope scope(layers::LayerFlushGuest, tag);
         x86::CPU copy = cpu;
         copy.esp -= 4 * x86::reg32(args.size() + 1);
         x86::reg32 at = copy.esp + 4;
@@ -487,9 +583,10 @@ void prefetchRecords(x86::reg32 keys, x86::reg32 i, x86::reg32 count)
 }
 
 // SetTransform (0x71e660, thiscall on the effect object e): view and projection when the view's frame or the effect
-// changed, then the world-derived parameters of the effect.
+// changed, then the world-derived parameters of the effect. skip (GPU transform runs, render::Role* bits): the world
+// matrix goes to WorldViewProj and the parameters of the other roles are not set.
 template< typename S >
-void setTransform(S& s, const EffectFields& f, x86::reg32 matrix, x86::reg32 view, bool flagged)
+void setTransform(S& s, const EffectFields& f, x86::reg32 matrix, x86::reg32 view, bool flagged, uint8_t skip = 0)
 {
     const x86::reg32 e = f.e;
     const x86::reg32 current = s.load(CurrentEffect);
@@ -519,7 +616,8 @@ void setTransform(S& s, const EffectFields& f, x86::reg32 matrix, x86::reg32 vie
     const x86::reg32 effect = f.fx;
     float m[16];
     memcpy(m, floats(matrix), sizeof(m));
-    if (const x86::reg32 handle = f.worldTranspose)
+    const x86::reg32 worldTranspose = skip & pf::render::RoleWorldTranspose ? 0 : f.worldTranspose;
+    if (const x86::reg32 handle = worldTranspose)
     {
         // The transpose of the rows normalised and their cross product; the guest's 4th row and column are
         // uninitialised stack, 0 here and not compared.
@@ -538,17 +636,23 @@ void setTransform(S& s, const EffectFields& f, x86::reg32 matrix, x86::reg32 vie
         }
         s.matrix(effect, handle, t, mask);
     }
-    if (const x86::reg32 handle = f.worldView)
+    const x86::reg32 worldView = skip & pf::render::RoleWorldView ? 0 : f.worldView;
+    if (const x86::reg32 handle = worldView)
     {
         float wv[16];
         multiply(m, floats(viewMatrix), wv);
         s.matrix(effect, handle, wv);
     }
-    if (const x86::reg32 handle = f.world)
+    const x86::reg32 world = skip & pf::render::RoleWorld ? 0 : f.world;
+    if (const x86::reg32 handle = world)
         s.matrix(effect, handle, m);
     if (fixed)
     {
         s.transform(0x100, m);
+    }
+    else if (skip & pf::render::RoleWorldViewProj)
+    {
+        s.matrix(effect, f.worldViewProj, m);
     }
     else
     {
@@ -556,8 +660,8 @@ void setTransform(S& s, const EffectFields& f, x86::reg32 matrix, x86::reg32 vie
         multiply(m, floats(combined), wvp);
         s.matrix(effect, f.worldViewProj, wvp);
     }
-    const x86::reg32 eye = f.eye;
-    const x86::reg32 light = f.light;
+    const x86::reg32 eye = skip & pf::render::RoleEye ? 0 : f.eye;
+    const x86::reg32 light = skip & pf::render::RoleLight ? 0 : f.light;
     if (eye || light)
     {
         float inverse[16];
@@ -580,7 +684,7 @@ void setTransform(S& s, const EffectFields& f, x86::reg32 matrix, x86::reg32 vie
         }
     }
     const x86::reg32 headlight = f.headlight;
-    if (headlightWithFields() ? f.headlightOn : headlightSet(e, headlight))
+    if (!(skip & pf::render::RoleHeadlight) && (headlightWithFields() ? f.headlightOn : headlightSet(e, headlight)))
     {
         static const float bias[16] = { 0.5f, 0, 0, 0, 0, 0.5f, 0, 0, 0, 0, 0.5f, 0, 0.5f, 0.5f, 0.5f, 1 };
         float wvp[16], out[16];
@@ -1062,6 +1166,16 @@ bool uniformsFor(const nr::Pass* table)
 {
     return uniformsMode() >= 2 || (uniformsMode() == 1 && table->world);
 }
+
+// Effect runs recorded as compact draws the render thread builds (draw_record=1, before native_uniforms; 2 with the
+// direct parameters' constants written by their setters), 0 (default) none.
+int drawRecord()
+{
+    static int s_record = -1;
+    if (s_record < 0)
+        s_record = pf::Config::getInt("draw_record", 2);
+    return s_record;
+}
 #endif
 
 // A Start method startMethod performs natively.
@@ -1118,10 +1232,272 @@ nr::Pass* nativeTable(win32::WinApplication* app, x86::CPU& cpu, x86::reg32 e, u
 }
 
 #if NFSC_RENDER_CHECK
-nr::Run s_shadow(false);
+nr::Run s_shadow(nr::Run::Shadow);
 nr::Run* s_feed = nullptr;     // the shadow run the steps' calls go to
 #else
-nr::Run s_run(true);
+nr::Run s_run(nr::Run::Emit);
+nr::Run s_compact(nr::Run::Compact);
+#endif
+
+// ---- GPU transform (gpu_transform=1) -----------------------------------------------------------------------------
+
+namespace render = pf::render;
+
+// The roles a run leaves to its pass's GPU transform program (render::Role* bits; 0: the CPU sets every parameter):
+// the pass has one, the run one pass and the standard SetTransform, WorldViewProj is bound at the program's world
+// registers, and each other role's parameter is bound only where the program does without it (pixel registers only
+// when the fragment program reads none).
+uint8_t gpuRoles(const nr::Pass* pass, const EffectFields& f)
+{
+    if (!pass || pass->passes != 1 || f.fixed || f.transformMethod != SetTransformMethod || !f.worldViewProj)
+        return 0;
+    const uint8_t program = render::vertexProgram(render::VertexProgram(pass->programs.vertexProgram)).gpuProgram;
+    if (!program)
+        return 0;
+    const render::VertexProgramInfo& gpu = render::vertexProgram(render::VertexProgram(program));
+    const render::FragmentProgramInfo& fragment =
+        render::fragmentProgram(render::FragmentProgram(pass->programs.fragmentProgram));
+    bool bound = false;
+    for (const nr::PassConstant& c : pass->constants)
+    {
+        if (c.handle != f.worldViewProj)
+            continue;
+        if (c.pixel || c.first != gpu.worldRegister || c.count != 4)
+            return 0;
+        bound = true;
+    }
+    if (!bound)
+        return 0;
+    const std::pair<uint8_t, x86::reg32> roles[] = {
+        { render::RoleWorld, f.world }, { render::RoleWorldView, f.worldView },
+        { render::RoleWorldTranspose, f.worldTranspose }, { render::RoleEye, f.eye }, { render::RoleLight, f.light },
+        { render::RoleHeadlight, f.headlight } };
+    uint8_t skip = render::RoleWorldViewProj;
+    for (const auto& role : roles)
+    {
+        bool without = true;
+        for (const nr::PassConstant& c : pass->constants)
+        {
+            if (role.second && c.handle == role.second)
+                without = without && (gpu.roles & role.first)
+                       && (!c.pixel || (fragment.flags & render::ProgramVertexRegisters));
+        }
+        if (without)
+            skip |= role.first;
+    }
+    return skip;
+}
+
+const float s_textureBias[16] = { 0.5f, 0, 0, 0, 0, 0.5f, 0, 0, 0, 0, 0.5f, 0, 0.5f, 0.5f, 0.5f, 1 };
+
+// The first count columns of a matrix as constant registers (register j: column j).
+void columns(const float* m, float* out, uint32_t count)
+{
+    for (uint32_t j = 0; j < count; ++j)
+        for (uint32_t i = 0; i < 4; ++i)
+            out[4 * j + i] = m[4 * i + j];
+}
+
+// A view's block (render::ViewRegisters registers): the combined matrix SetTransform takes for flagged records or
+// the others, the view matrix, the eye position and the headlight view's combined matrix times the texture bias.
+void viewBlock(x86::reg32 view, bool flagged, float* out)
+{
+    columns(floats(view + (flagged ? 0x190 : 0x140)), out + 4 * render::ViewViewProj, 4);
+    columns(floats(view + 0x100), out + 4 * render::ViewView, 3);
+    const float* eye = floats(view + 0x40);
+    float* e = out + 4 * render::ViewEye;
+    e[0] = eye[0];
+    e[1] = eye[1];
+    e[2] = eye[2];
+    e[3] = 1.0f;
+    float headlight[16];
+    multiply(floats(ViewTable + 9 * 0x1e0 + 0x140), s_textureBias, headlight);
+    columns(headlight, out + 4 * render::ViewHeadlight, 4);
+}
+
+// The GPU transform of the effect run: the roles left to the GPU and the state word value set.
+struct GpuRun
+{
+    uint8_t     skip = 0;
+    uint32_t    state = 0;
+};
+GpuRun s_gpu;
+x86::reg32 s_gpuView = 0;       // the view whose blocks the flush sent
+
+// gpu_transform of the frame being recorded (0 in the render check build).
+bool gpuEnabled(const Exec& exec)
+{
+#if NFSC_RENDER_CHECK
+    RC_USE(exec);
+    return false;
+#else
+    return exec.device && exec.device->transformMode() > 0;
+#endif
+}
+
+// A run's start: its roles; SetTransform's cache is cleared so that its first record sets the world matrix.
+void startGpu(Exec& exec, const nr::Pass* pass, const EffectFields& f)
+{
+    s_gpu = GpuRun();
+    if (!gpuEnabled(exec))
+        return;
+    s_gpu.skip = gpuRoles(pass ? pass : nr::activePass(f.fx), f);
+    if (s_gpu.skip)
+        rc::st32(LastMatrix, 0);
+}
+
+// A record of a GPU transform run: the view's blocks once per flush and view, the slot of the record's combined
+// matrix.
+void recordGpu(Exec& exec, x86::reg32 view, bool flagged)
+{
+    if (view != s_gpuView)
+    {
+        float block[render::ViewRegisters * 4];
+        for (uint32_t slot = 0; slot < d3d9::ViewSlots; ++slot)
+        {
+            viewBlock(view, slot != 0, block);
+            const layers::Scope scope(layers::LayerDevState, exec.tag);
+            exec.device->setView(slot, block);
+        }
+        s_gpuView = view;
+    }
+    const uint32_t value = flagged ? 2 : 1;
+    if (value != s_gpu.state)
+    {
+        exec.renderState(d3d9::GpuTransformState, value);
+        s_gpu.state = value;
+    }
+}
+
+// A run's end: the state word back to 0 and SetTransform's cache cleared for the CPU's parameters.
+void endGpu(Exec& exec)
+{
+    if (s_gpu.state)
+        exec.renderState(d3d9::GpuTransformState, 0);
+    if (s_gpu.skip)
+        rc::st32(LastMatrix, 0);
+    s_gpu = GpuRun();
+}
+
+#if NFSC_RENDER_CHECK
+// Render check build with gpu_transform=1: per record of a run that would leave roles to the GPU, the products the
+// GPU transform program forms (modelled in its order from the world matrix and the view block the flush would send)
+// against SetTransform's; reported apart from the bit checks, largest error relative to the largest element.
+struct GpuModel
+{
+    uint64_t records = 0, over = 0;
+    double worst[5] = {};       // clip matrix, eye, view direction, rotation, headlight
+};
+GpuModel s_gpuModel;
+
+bool gpuModelEnabled()
+{
+    static const bool s_on = pf::Config::getInt("gpu_transform", 1) > 0;
+    return s_on;
+}
+
+double relativeError(const float* model, const float* cpu, uint32_t count)
+{
+    double largest = 0.0, error = 0.0;
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        largest = std::max(largest, std::fabs(double(cpu[i])));
+        error = std::max(error, std::fabs(double(model[i]) - double(cpu[i])));
+    }
+    return error / std::max(largest, 1e-30);
+}
+
+// Column j of w * m from w's columns (registers) and m's column j, as transform.h's terms.
+void modelColumn(const float* w, const float* m, float* out)
+{
+    for (uint32_t i = 0; i < 4; ++i)
+        out[i] = w[i] * m[0] + w[4 + i] * m[1] + w[8 + i] * m[2] + w[12 + i] * m[3];
+}
+
+void checkGpuModel(const nr::Pass* pass, const EffectFields& f, x86::reg32 matrix, x86::reg32 view, bool flagged)
+{
+    const uint8_t roles = gpuRoles(pass ? pass : nr::activePass(f.fx), f);
+    if (!roles)
+        return;
+    const float* m = floats(matrix);
+    float w[16], block[render::ViewRegisters * 4];
+    columns(m, w, 4);
+    viewBlock(view, flagged, block);
+    double error[5] = {};
+    // The clip matrix (the model's per-vertex two steps as one matrix), registers against WorldViewProj's.
+    float cpu[16], wvp[16], model[16];
+    multiply(m, floats(view + (flagged ? 0x190 : 0x140)), wvp);
+    columns(wvp, cpu, 4);
+    for (uint32_t j = 0; j < 4; ++j)
+        modelColumn(w, block + 4 * (render::ViewViewProj + j), model + 4 * j);
+    error[0] = relativeError(model, cpu, 16);
+    if (roles & render::RoleEye)
+    {
+        float inverse[16], local[4];
+        const float* eye = floats(view + 0x40);
+        const float position[4] = { eye[0], eye[1], eye[2], 1.0f };
+        rigidInverse(m, inverse);
+        transform4(position, inverse, local);
+        const float* e = block + 4 * render::ViewEye;
+        const float d[3] = { e[0] - w[3], e[1] - w[7], e[2] - w[11] };
+        float modelEye[3];
+        for (uint32_t j = 0; j < 3; ++j)
+            modelEye[j] = d[0] * w[j] + d[1] * w[4 + j] + d[2] * w[8 + j];
+        error[1] = relativeError(modelEye, local, 3);
+    }
+    if (roles & render::RoleWorldView)
+    {
+        float wv[16], wvColumns[16], modelView[12];
+        multiply(m, floats(view + 0x100), wv);
+        columns(wv, wvColumns, 3);
+        for (uint32_t j = 0; j < 3; ++j)
+            modelColumn(w, block + 4 * (render::ViewView + j), modelView + 4 * j);
+        error[2] = relativeError(modelView, wvColumns, 12);
+    }
+    if (roles & render::RoleWorldTranspose)
+    {
+        float n0[3], n1[3], c[3], cpuRows[9], modelRows[9];
+        normalize(m, n0);
+        normalize(m + 4, n1);
+        cross(n0, n1, c);
+        for (uint32_t k = 0; k < 3; ++k)
+        {
+            cpuRows[k] = n0[k];
+            cpuRows[3 + k] = n1[k];
+            cpuRows[6 + k] = c[k];
+        }
+        for (uint32_t r = 0; r < 2; ++r)
+        {
+            const float x = w[r], y = w[4 + r], z = w[8 + r];
+            const float scale = 1.0f / std::sqrt(x * x + y * y + z * z);
+            modelRows[3 * r] = x * scale;
+            modelRows[3 * r + 1] = y * scale;
+            modelRows[3 * r + 2] = z * scale;
+        }
+        modelRows[6] = modelRows[1] * modelRows[5] - modelRows[2] * modelRows[4];
+        modelRows[7] = modelRows[2] * modelRows[3] - modelRows[0] * modelRows[5];
+        modelRows[8] = modelRows[0] * modelRows[4] - modelRows[1] * modelRows[3];
+        error[3] = relativeError(modelRows, cpuRows, 9);
+    }
+    if (roles & render::RoleHeadlight)
+    {
+        float product[16], headlight[16];
+        multiply(m, floats(ViewTable + 9 * 0x1e0 + 0x140), product);
+        multiply(product, s_textureBias, headlight);
+        columns(headlight, cpu, 4);
+        for (uint32_t j = 0; j < 4; ++j)
+            modelColumn(w, block + 4 * (render::ViewHeadlight + j), model + 4 * j);
+        error[4] = relativeError(model, cpu, 16);
+    }
+    ++s_gpuModel.records;
+    bool over = false;
+    for (uint32_t i = 0; i < 5; ++i)
+    {
+        s_gpuModel.worst[i] = std::max(s_gpuModel.worst[i], error[i]);
+        over = over || error[i] > 1e-4;
+    }
+    s_gpuModel.over += over ? 1 : 0;
+}
 #endif
 
 // ---- The flush ---------------------------------------------------------------------------------------------------
@@ -1131,21 +1507,35 @@ struct CheckStats
 {
     uint64_t steps = 0, equal = 0, differ = 0, stores = 0, storesDiffer = 0, wildcards = 0;
     uint64_t runs = 0, runEnds = 0, runEndsDiffer = 0, unmatched = 0, abandoned = 0;
-    uint32_t flushes = 0, reported = 0;
+    uint32_t flushes = 0, reported = 0, storesReported = 0;
 };
 CheckStats s_check;
 
-// The shadow run gets a checked step's calls: states, commits and draws, its draws matched with the translated
-// draws recorded since serial. Translated parts it cannot follow end the shadow.
+// The shadow run gets a checked step's calls: matrix and vector setters (taking the translated call's floats, which
+// include the masked ones), states, commits and draws, its draws matched with the translated draws recorded since
+// serial. Translated parts it cannot follow end the shadow.
 template< typename P >
-void feed(Exec& exec, x86::reg32 record, const char* step, const P& plan, uint32_t serial)
+void feed(Exec& exec, x86::reg32 record, const char* step, const P& plan, uint32_t serial,
+          const std::vector<direct::TraceCall>& trace)
 {
     if (!s_feed)
         return;
-    for (const direct::TraceCall& c : plan.calls)
+    for (size_t i = 0; i < plan.calls.size(); ++i)
     {
+        const direct::TraceCall& c = plan.calls[i];
+        const bool aligned = i < trace.size() && trace[i].kind == c.kind && trace[i].args[1] == c.args[1]
+                          && trace[i].floats == c.floats;
+        const float* values = aligned ? trace[i].value : c.value;
+        const void* owner = reinterpret_cast<const void*>(uintptr_t(c.args[0]));
         switch (c.kind)
         {
+        case direct::TraceEffectMatrix:
+            s_feed->setDirect(owner, c.args[1], values, true);
+            break;
+        case direct::TraceEffectVectors:
+            if (c.args[2] == 1)
+                s_feed->setDirect(owner, c.args[1], values, false);
+            break;
         case direct::TraceRenderState:
             s_feed->renderState(c.args[0], c.args[1]);
             break;
@@ -1160,6 +1550,7 @@ void feed(Exec& exec, x86::reg32 record, const char* step, const P& plan, uint32
             break;
         case direct::TraceWildcard:
             ++s_check.abandoned;
+            s_feed->compactCheckEnd(false);
             s_feed = nullptr;
             return;
         default:
@@ -1184,6 +1575,7 @@ void endShadow()
     if (!s_feed)
         return;
     ++s_check.runEnds;
+    s_feed->compactCheckEnd(true);
     const uint32_t differ = s_feed->checkEnd(s_check.reported < 32);
     if (differ)
     {
@@ -1265,9 +1657,9 @@ void compare(const char* step, x86::reg32 record, const Plan& plan, const std::v
         if (rc::ld32(st.first) != st.second)
         {
             ++s_check.storesDiffer;
-            if (s_check.reported < 32)
+            if (s_check.storesReported < 16)
             {
-                ++s_check.reported;
+                ++s_check.storesReported;
                 pf::logInfo("render check: flush %u record 0x%08x %s: store 0x%08x native 0x%08x translated 0x%08x",
                             s_check.flushes, record, step, st.first, st.second, rc::ld32(st.first));
             }
@@ -1313,7 +1705,7 @@ void step(Exec& exec, const char* name, x86::reg32 record, N native, GuestFuncti
     exec.guest(function, self, args);
     direct::g_trace = nullptr;
     compare(name, record, plan, trace);
-    feed(exec, record, name, plan, serial);
+    feed(exec, record, name, plan, serial, trace);
 }
 
 // The same with the translated part given as a callable.
@@ -1328,7 +1720,7 @@ void stepCall(Exec& exec, const char* name, x86::reg32 record, N native, G trans
     translated();
     direct::g_trace = nullptr;
     compare(name, record, plan, trace);
-    feed(exec, record, name, plan, serial);
+    feed(exec, record, name, plan, serial, trace);
 }
 #else
 template< typename N >
@@ -1374,15 +1766,21 @@ void endEffect(win32::WinApplication* app, x86::CPU& cpu, x86::reg32 e)
 void closeEffect(Exec& exec, x86::reg32 record, x86::reg32 e)
 {
     if (switchEnabled())
+    {
         stepCall(exec, "effect end", record, [&](auto& s) { finishEffect(s, e); },
                  [&] { endEffect(exec.app, exec.cpu, e); });
+    }
     else
+    {
+        const layers::Scope scope(layers::LayerFlushGuest, exec.tag);
         endEffect(exec.app, exec.cpu, e);
+    }
 }
 
 // Ends the effect run of e, and its native run or shadow.
 void finishRun(Exec& exec, x86::reg32 record, x86::reg32 e)
 {
+    endGpu(exec);
     closeEffect(exec, record, e);
 #if NFSC_RENDER_CHECK
     endShadow();
@@ -1400,6 +1798,7 @@ void virtualCall(Exec& exec, x86::reg32 e, uint32_t slot, x86::reg32 expected, G
         exec.guest(known, e, args);
         return;
     }
+    const layers::Scope scope(layers::LayerFlushGuest, exec.tag);
     x86::CPU copy = exec.cpu;
     copy.esp -= 4 * x86::reg32(args.size());
     x86::reg32 at = copy.esp;
@@ -1419,6 +1818,7 @@ void flush(win32::WinApplication* app, x86::CPU& cpu)
     const x86::reg32 total = rc::ld32(RecordCount);
     if (!total)
         return;
+    s_vector = vectorEnabled();
 #if NFSC_RENDER_CHECK
     if (++s_check.flushes % 2000 == 0)
         pf::logInfo("render check: %u flushes, %llu steps: %llu equal, %llu differ, %llu with translated parts; "
@@ -1437,6 +1837,12 @@ void flush(win32::WinApplication* app, x86::CPU& cpu)
                     static_cast<unsigned long long>(s_check.abandoned),
                     static_cast<unsigned long long>(s_shadow.syncs()),
                     static_cast<unsigned long long>(s_shadow.syncsDiffer()));
+    if (gpuModelEnabled() && s_check.flushes % 2000 == 0)
+        pf::logInfo("render check: gpu transform model: %llu records, %llu over 1e-4; largest relative error: clip "
+                    "%.2e, eye %.2e, view direction %.2e, rotation %.2e, headlight %.2e",
+                    static_cast<unsigned long long>(s_gpuModel.records),
+                    static_cast<unsigned long long>(s_gpuModel.over), s_gpuModel.worst[0], s_gpuModel.worst[1],
+                    s_gpuModel.worst[2], s_gpuModel.worst[3], s_gpuModel.worst[4]);
     const d3d9::Device* checked = direct::device(rc::ld32(DevicePointer));
     if (checked && s_check.flushes % 2000 == 0)
         pf::logInfo("render check: effect constants: %llu draws compared, %llu differ",
@@ -1444,9 +1850,14 @@ void flush(win32::WinApplication* app, x86::CPU& cpu)
                     static_cast<unsigned long long>(checked->constantCheckDiffer()));
 #endif
     Exec exec{app, cpu, direct::device(rc::ld32(DevicePointer))};
+    exec.tag = layers::on() && display::onDisplayThread(cpu);
+    const layers::Scope flushScope(layers::LayerFlush, exec.tag);
     x86::reg32 current = 0;
     uint8_t lowLod = 0xff;
     EffectFields fields;
+    nr::Pass* runTable = nullptr;
+    bool runStarted = false;
+    s_gpuView = 0;
     const x86::reg32 keys = rc::ld32(SortKeys);
     for (x86::reg32 i = 0; x86::sreg32(i) < x86::sreg32(rc::ld32(RecordCount)); ++i)
     {
@@ -1464,13 +1875,23 @@ void flush(win32::WinApplication* app, x86::CPU& cpu)
             nr::Pass* table = nativeTable(app, cpu, recordEffect, low, i);
             if (table)
             {
+                // Shadows take the four ways (direct setters or not, compact or finished draws) by a hash of their
+                // count, so that every effect's runs get all four over the frames.
                 ++s_check.runs;
-                s_shadow.begin(exec.device, table);
+                const uint32_t mix = uint32_t(s_check.runs) * 2654435761u;
+                s_shadow.begin(exec.device, table, (mix >> 31) != 0, (mix >> 30 & 1) != 0);
             }
 #else
-            nr::Pass* table = uniformsMode() ? nativeTable(app, cpu, recordEffect, low, i) : nullptr;
-            if (table && uniformsFor(table))
+            nr::Pass* table = uniformsMode() || drawRecord() ? nativeTable(app, cpu, recordEffect, low, i) : nullptr;
+            if (table && drawRecord())
             {
+                const layers::Scope scope(layers::LayerRunBegin, exec.tag);
+                s_compact.begin(exec.device, table, drawRecord() >= 2);
+                exec.run = &s_compact;
+            }
+            else if (table && uniformsFor(table))
+            {
+                const layers::Scope scope(layers::LayerRunBegin, exec.tag);
                 s_run.begin(exec.device, table);
                 exec.run = &s_run;
             }
@@ -1492,18 +1913,32 @@ void flush(win32::WinApplication* app, x86::CPU& cpu)
             fields.e = 0;
             current = recordEffect;
             lowLod = low;
+            runTable = table;
+            runStarted = true;
         }
         const x86::reg32 e = rc::ld32(CurrentEffect);
         if (fields.e != e || !fieldsPerRun())
             readFields(fields, e);
+        if (runStarted)
+        {
+            startGpu(exec, runTable, fields);
+            runStarted = false;
+        }
         const x86::reg32 view = ViewTable + rc::ld32(rc::ld32(CurrentView) + 4) * 0x1e0;
         const bool flagged = rc::ld8(rc::ld32(record + 0x40) + 0x34) != 0;
         const x86::reg32 matrix = rc::ld32(record + 0x38);
+        const uint8_t skip = s_gpu.skip;
+        if (skip)
+            recordGpu(exec, view, flagged);
         if (fields.transformMethod == SetTransformMethod)
-            step(exec, "transform", record, [&](auto& s) { setTransform(s, fields, matrix, view, flagged); },
+            step(exec, "transform", record, [&](auto& s) { setTransform(s, fields, matrix, view, flagged, skip); },
                  sub_71e660, e, {matrix, view, x86::reg32(flagged)});
         else
             virtualCall(exec, e, 8, 0, nullptr, {matrix, view, x86::reg32(flagged)});
+#if NFSC_RENDER_CHECK
+        if (gpuModelEnabled() && fields.transformMethod == SetTransformMethod)
+            checkGpuModel(runTable, fields, matrix, view, flagged);
+#endif
         add32(CountTransforms, 1);
         if (matrix == IdentityMatrix)
             add32(CountIdentity, 1);
@@ -1559,6 +1994,7 @@ void flush(win32::WinApplication* app, x86::CPU& cpu)
             }
             if (const x86::reg32 buffer = rc::ld32(mesh + 0x74))
             {
+                const layers::Scope scope(layers::LayerDevState, exec.tag);
                 exec.device->SetStreamSource(app, cpu, 0, static_cast<d3d9::Buffer*>(d3d9::lookup(buffer)), 0,
                                              rc::ld32(recordEffect + 8));
                 rc::st32(StreamBuffer, rc::ld32(mesh + 0x74));
@@ -1567,6 +2003,7 @@ void flush(win32::WinApplication* app, x86::CPU& cpu)
             const x86::reg32 indices = rc::ld32(info + 0x28);
             if (indices != rc::ld32(Indices))
             {
+                const layers::Scope scope(layers::LayerDevState, exec.tag);
                 exec.device->SetIndices(app, cpu, static_cast<d3d9::Buffer*>(d3d9::lookup(indices)));
                 rc::st32(Indices, rc::ld32(info + 0x28));
                 add32(CountIndices, 1);
@@ -1598,7 +2035,10 @@ void flush(win32::WinApplication* app, x86::CPU& cpu)
             const x86::reg32 passes = rc::ld32(recordEffect + 0x14);
             exec.commit(rc::ld32(recordEffect + 0x44));
             for (x86::sreg32 p = x86::sreg32(passes); p > 0; --p)
+            {
+                const layers::Scope scope(layers::LayerDevDraw, exec.tag);
                 exec.device->DrawPrimitiveUP(app, cpu, 5, rc::ld32(mesh) - 2, rc::host(mesh + 4), 0x18);
+            }
             exec.renderState(0xe, 1);
             add32(CountStrips, 1);
             const x86::reg32 pool = rc::ld32(StripPool);

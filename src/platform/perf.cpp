@@ -1,5 +1,6 @@
 #include <platform/perf.h>
 #include <platform/log.h>
+#include <platform/sync.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/power.h>
@@ -33,6 +34,21 @@ std::atomic<uint32_t> s_preemptSum{0};
 std::atomic<uint32_t> s_preemptMax{0};
 std::atomic<uint32_t> s_gpuBusyCount{0};
 std::atomic<uint32_t> s_gpuBusySum{0};
+
+// The display thread's waits for the game state lock since the last log line, under s_stateWaitLock.
+struct StateWaits
+{
+    uint32_t count;
+    uint32_t us;
+    uint32_t takes;
+    StateWait longest;
+    uint32_t holds;
+    StateHold longestHold;
+};
+StateWaits s_stateWaits{};
+LwMutex s_stateWaitLock("perf_state_waits");
+// The game thread's time without the execution lock since start.
+std::atomic<uint32_t> s_gameUnlockedTotal{0};
 
 double msPerFrame(uint32_t microseconds, uint32_t frames)
 {
@@ -72,7 +88,7 @@ struct Tracked
     SceUID thread;
     uint64_t lastClocks;    // updated by the log
 };
-const int TrackedCount = 10;
+const int TrackedCount = 12;
 Tracked s_tracked[TrackedCount];
 std::atomic<int> s_trackedCount{0};
 
@@ -313,14 +329,33 @@ void logBlocking(uint32_t elapsed, uint32_t frames)
                                   overlap[OverlapDisplayWaitUs] + displayWaits[DisplaySlot] +
                                   displayWaits[DisplaySubmit] + displayWaits[DisplayGpu] + displayWaits[DisplayCs];
         const uint32_t wall = overlap[OverlapDisplayUs];
+        StateWaits state;
+        {
+            LwLockGuard guard(s_stateWaitLock);
+            state = s_stateWaits;
+            s_stateWaits = StateWaits{};
+        }
+        const StateWait& longest = state.longest;
+        const StateHold& hold = state.longestHold;
+        const char* holdThread = hold.us ? trackedName(hold.hostThread) : nullptr;
         logInfo("%s", line.text);
         logInfo("perf: display blocked: call %.1f ms = cpu %.1f + frame slot %.1f + submit %.1f + gpu query %.1f + "
-                "cs %.1f + execution lock %.1f + port locks %.1f + preempted or unmeasured %.1f",
+                "cs %.1f + execution lock %.1f + port locks %.1f + preempted or unmeasured %.1f | game state lock "
+                "waits %.1f/frame %.2f ms (%.1f takes by others/wait), longest %.1f ms (%u takes by others, holder "
+                "%s 0x%x) | holds begun in them %.1f/frame, longest %.1f ms by %s 0x%x (host %s 0x%x) in 0x%08x "
+                "from 0x%08x, %.1f ms of it without the execution lock",
                 msPerFrame(wall, frames), msPerFrame(displayCpu, frames),
                 msPerFrame(displayWaits[DisplaySlot], frames), msPerFrame(displayWaits[DisplaySubmit], frames),
                 msPerFrame(displayWaits[DisplayGpu], frames), msPerFrame(displayWaits[DisplayCs], frames),
                 msPerFrame(overlap[OverlapHoldUs], frames), msPerFrame(overlap[OverlapDisplayWaitUs], frames),
-                msPerFrame(wall > measured ? wall - measured : 0, frames));
+                msPerFrame(wall > measured ? wall - measured : 0, frames), double(state.count) / frames,
+                msPerFrame(state.us, frames), state.count ? double(state.takes) / state.count : 0.0,
+                double(longest.us) / 1000.0, unsigned(longest.takes),
+                longest.holder >= 0 && longest.holder < HolderCount ? s_holderNames[longest.holder] : "none",
+                unsigned(longest.guestId), double(state.holds) / frames, double(hold.us) / 1000.0,
+                hold.kind >= 0 && hold.kind < HolderCount ? s_holderNames[hold.kind] : "-", unsigned(hold.guestId),
+                holdThread ? holdThread : "thread", unsigned(hold.hostThread), unsigned(hold.function),
+                unsigned(hold.caller), double(hold.unlockedUs) / 1000.0);
         return;
     }
     logInfo("%s", line.text);
@@ -394,6 +429,34 @@ uint32_t s_triangles = 0;
 uint32_t s_peakTriangles = 0;
 uint32_t s_lastPresent = 0;
 uint32_t s_frameMax = 0;
+const int ListRecorders = 4;
+uint32_t s_listFrames = 0;
+uint32_t s_listRanges[ListRecorders] = {};
+int s_listRecorders = 0;
+uint32_t s_listWaits = 0;
+uint32_t s_listWaitUs = 0;
+uint32_t s_listWaitMax = 0;
+uint32_t s_listRaised = 0;
+uint32_t s_listRaisedUs = 0;
+
+// First log line's command list part: per frame recorded into lists, the ranges by recorder and the render thread's
+// waits for the helpers.
+void appendLists(Line& line)
+{
+    if (!s_listFrames)
+        return;
+    const double frames = s_listFrames;
+    line.append(" | lists %u frames: ranges", unsigned(s_listFrames));
+    for (int i = 0; i < s_listRecorders; ++i)
+        line.append("%s%.1f", i ? "/" : " ", s_listRanges[i] / frames);
+    line.append(", helper waits %.0f%% %.2f ms (max %.1f), raised %.0f%% %.2f ms", s_listWaits * 100.0 / frames,
+                s_listWaitUs / 1000.0 / frames, s_listWaitMax / 1000.0, s_listRaised * 100.0 / frames,
+                s_listRaisedUs / 1000.0 / frames);
+    s_listFrames = 0;
+    for (uint32_t& ranges : s_listRanges)
+        ranges = 0;
+    s_listWaits = s_listWaitUs = s_listWaitMax = s_listRaised = s_listRaisedUs = 0;
+}
 
 }
 
@@ -520,6 +583,29 @@ void preemptWait(uint32_t microseconds)
     raiseMax(s_preemptMax, microseconds);
 }
 
+void stateLockWait(const StateWait& wait)
+{
+    LwLockGuard guard(s_stateWaitLock);
+    ++s_stateWaits.count;
+    s_stateWaits.us += wait.us;
+    s_stateWaits.takes += wait.takes;
+    if (wait.us >= s_stateWaits.longest.us)
+        s_stateWaits.longest = wait;
+}
+
+void stateLockHold(const StateHold& hold)
+{
+    LwLockGuard guard(s_stateWaitLock);
+    ++s_stateWaits.holds;
+    if (hold.us >= s_stateWaits.longestHold.us)
+        s_stateWaits.longestHold = hold;
+}
+
+uint32_t gameUnlockedTotal()
+{
+    return s_gameUnlockedTotal.load(std::memory_order_relaxed);
+}
+
 void gpuBusy(uint32_t microseconds)
 {
     s_gpuBusyCount.fetch_add(1, std::memory_order_relaxed);
@@ -536,6 +622,7 @@ void setGpuObserver(GpuObserver observer)
 void gameBlocked(Block block, uint32_t microseconds, uint32_t relockUs)
 {
     s_blocked[block].fetch_add(microseconds, std::memory_order_relaxed);
+    s_gameUnlockedTotal.fetch_add(microseconds, std::memory_order_relaxed);
     s_blockCount.fetch_add(1, std::memory_order_relaxed);
     s_relock.fetch_add(relockUs, std::memory_order_relaxed);
 }
@@ -596,14 +683,243 @@ void timerFired(uint32_t callback, uint32_t microseconds)
     }
 }
 
-void framePresented(uint32_t drawCalls, uint32_t triangles)
+void commandLists(const uint32_t* ranges, int recorders, ListWait wait, uint32_t waitUs)
+{
+    ++s_listFrames;
+    s_listRecorders = std::min(recorders, ListRecorders);
+    for (int i = 0; i < s_listRecorders; ++i)
+        s_listRanges[i] += ranges[i];
+    if (wait == ListNoWait)
+        return;
+    ++s_listWaits;
+    s_listWaitUs += waitUs;
+    s_listWaitMax = std::max(s_listWaitMax, waitUs);
+    if (wait == ListRaised)
+    {
+        ++s_listRaised;
+        s_listRaisedUs += waitUs;
+    }
+}
+
+namespace
+{
+
+// GPU event timeline, under s_timelineLock. Moments of the last frames by frame index (0: not seen).
+const uint32_t TimelineFrames = 16;
+struct FrameMoments
+{
+    uint32_t frame;
+    uint32_t at[MomentCount];
+};
+FrameMoments s_moments[TimelineFrames] = {};
+
+// Waits of a kind summed: each moment of the waited frame relative to its submit (frames that have the moment).
+struct WaitTimeline
+{
+    uint32_t us;                    // the wait
+    uint32_t frame;
+    uint32_t sum[MomentCount];      // microseconds after the submit
+    uint32_t count[MomentCount];
+    uint32_t began, done;           // wait start and end after the submit
+    uint32_t flip, flipCount;       // display callback of frame - 2 (frees the frame's display buffer) after submit
+    uint32_t gated;                 // waits whose frame was kicked before that callback
+    uint32_t blocks, blockUs;       // memory blocks allocated between the submit and the end of the wait
+};
+struct QueryStats
+{
+    uint32_t waits, done, us;
+    WaitTimeline all, worst;
+};
+QueryStats s_query{};
+
+// The last memory blocks allocated, and the interval's counts.
+const uint32_t RecentBlocks = 32;
+struct MemoryBlock
+{
+    const char* name;
+    uint32_t start, us;
+};
+MemoryBlock s_blocks[RecentBlocks] = {};
+uint32_t s_blockNext = 0;
+uint32_t s_blockAllocs = 0, s_blockAllocUs = 0, s_blockAllocMax = 0;
+const char* s_blockAllocMaxName = "";
+
+// Display: the vblank counter at the last game frame's callback end and the vblanks it asked for; frames held longer.
+uint32_t s_shownVcount = 0, s_shownVblanks = 0, s_shownFrames = 0, s_shownLate = 0, s_shownMax = 0;
+
+LwMutex s_timelineLock("perf_timeline");
+
+const char* const s_momentNames[MomentCount] = { "submit", "render start", "resolved", "recorded", "kicked", "queued",
+                                                 "callback" };
+
+void addWait(WaitTimeline& t, const FrameMoments& m, const FrameMoments* flip, uint32_t start, uint32_t end)
+{
+    const uint32_t submit = m.at[MomentSubmit];
+    t.us += end - start;
+    t.frame = m.frame;
+    for (int i = 1; i < MomentCount; ++i)
+    {
+        // A moment after the end of the wait (the callback) still counts: the waiter woke first.
+        if (m.at[i] && int32_t(m.at[i] - submit) >= 0)
+        {
+            t.sum[i] += m.at[i] - submit;
+            ++t.count[i];
+        }
+    }
+    t.began += int32_t(start - submit) > 0 ? start - submit : 0;
+    t.done += end - submit;
+    if (flip && flip->at[MomentCallback])
+    {
+        const int32_t after = int32_t(flip->at[MomentCallback] - submit);
+        t.flip += after > 0 ? uint32_t(after) : 0;
+        ++t.flipCount;
+        if (m.at[MomentKicked] && int32_t(flip->at[MomentCallback] - m.at[MomentKicked]) > 0)
+            ++t.gated;
+    }
+    for (const MemoryBlock& b : s_blocks)
+    {
+        if (b.us && int32_t(b.start + b.us - submit) > 0 && int32_t(end - b.start) > 0)
+        {
+            ++t.blocks;
+            t.blockUs += b.us;
+        }
+    }
+}
+
+void appendWait(Line& line, const WaitTimeline& t, uint32_t n)
+{
+    for (int i = 1; i < MomentCount; ++i)
+    {
+        if (t.count[i])
+            line.append(" %s +%.1f", s_momentNames[i], double(t.sum[i]) / 1000.0 / double(t.count[i]));
+    }
+    line.append(", wait from +%.1f to +%.1f; flip of frame - 2 +%.1f", double(t.began) / 1000.0 / n,
+                double(t.done) / 1000.0 / n, t.flipCount ? double(t.flip) / 1000.0 / t.flipCount : 0.0);
+}
+
+// Render thread, at each log line.
+void logQuery(uint32_t frames)
+{
+    QueryStats q;
+    uint32_t allocs, allocUs, allocMax, shownFrames, shownLate, shownMax;
+    const char* allocMaxName;
+    {
+        LwLockGuard guard(s_timelineLock);
+        q = s_query;
+        s_query = QueryStats{};
+        allocs = s_blockAllocs;
+        allocUs = s_blockAllocUs;
+        allocMax = s_blockAllocMax;
+        allocMaxName = s_blockAllocMaxName;
+        s_blockAllocs = s_blockAllocUs = s_blockAllocMax = 0;
+        shownFrames = s_shownFrames;
+        shownLate = s_shownLate;
+        shownMax = s_shownMax;
+        s_shownFrames = s_shownLate = s_shownMax = 0;
+    }
+    Line line;
+    line.append("perf: gpu query: %u waits, %u done, %.2f ms/frame | waited frames, ms after their submit:", q.waits,
+                q.done, frames ? msPerFrame(q.us, frames) : 0.0);
+    if (q.waits)
+    {
+        appendWait(line, q.all, q.waits);
+        line.append(" (kicked before it in %u) | worst %.1f ms, frame %u:", q.all.gated, double(q.worst.us) / 1000.0,
+                    q.worst.frame);
+        appendWait(line, q.worst, 1);
+        line.append(", memory blocks %u in %.1f ms during it", q.worst.blocks, double(q.worst.blockUs) / 1000.0);
+    }
+    line.append(" | memory blocks %u in %.1f ms (max %.1f %s) | shown %u frames, %u held over their vblanks (max %u)",
+                allocs, double(allocUs) / 1000.0, double(allocMax) / 1000.0, allocMaxName, shownFrames, shownLate,
+                shownMax);
+    logInfo("%s", line.text);
+}
+
+}
+
+void frameMoment(uint32_t frame, FrameMoment moment)
+{
+    if (!enabled() || !frame)
+        return;
+    const uint32_t time = now();
+    LwLockGuard guard(s_timelineLock);
+    FrameMoments& m = s_moments[frame % TimelineFrames];
+    if (m.frame != frame)
+    {
+        m = FrameMoments{};
+        m.frame = frame;
+    }
+    m.at[moment] = time;
+}
+
+void queryWait(uint32_t frame, uint32_t startUs, uint32_t endUs)
+{
+    if (!enabled() || !frame)
+        return;
+    LwLockGuard guard(s_timelineLock);
+    const FrameMoments& m = s_moments[frame % TimelineFrames];
+    if (m.frame != frame || !m.at[MomentSubmit])
+        return;
+    const FrameMoments* flip = frame > 2 && s_moments[(frame - 2) % TimelineFrames].frame == frame - 2
+                             ? &s_moments[(frame - 2) % TimelineFrames] : nullptr;
+    ++s_query.waits;
+    s_query.us += endUs - startUs;
+    addWait(s_query.all, m, flip, startUs, endUs);
+    if (endUs - startUs >= s_query.worst.us)
+    {
+        s_query.worst = WaitTimeline{};
+        addWait(s_query.worst, m, flip, startUs, endUs);
+    }
+}
+
+void queryDone()
+{
+    if (!enabled())
+        return;
+    LwLockGuard guard(s_timelineLock);
+    ++s_query.done;
+}
+
+void memoryBlock(const char* name, uint32_t startUs, uint32_t microseconds)
+{
+    if (!enabled())
+        return;
+    LwLockGuard guard(s_timelineLock);
+    s_blocks[s_blockNext] = MemoryBlock{ name, startUs, microseconds ? microseconds : 1 };
+    s_blockNext = (s_blockNext + 1) % RecentBlocks;
+    ++s_blockAllocs;
+    s_blockAllocUs += microseconds;
+    if (microseconds >= s_blockAllocMax)
+    {
+        s_blockAllocMax = microseconds;
+        s_blockAllocMaxName = name;
+    }
+}
+
+void frameShown(uint32_t vcount, uint32_t vblanks)
+{
+    if (!enabled())
+        return;
+    LwLockGuard guard(s_timelineLock);
+    if (s_shownVcount)
+    {
+        const uint32_t held = vcount - s_shownVcount;
+        ++s_shownFrames;
+        if (held > s_shownVblanks)
+            ++s_shownLate;
+        s_shownMax = std::max(s_shownMax, held);
+    }
+    s_shownVcount = vcount;
+    s_shownVblanks = vblanks;
+}
+
+bool framePresented(uint32_t drawCalls, uint32_t triangles)
 {
     const FrameObserver observer = s_frameObserver.load(std::memory_order_acquire);
     if (!enabled())
     {
         if (observer)
             observer(now());
-        return;
+        return false;
     }
     ++s_frames;
     s_drawCalls += drawCalls;
@@ -618,7 +934,7 @@ void framePresented(uint32_t drawCalls, uint32_t triangles)
         observer(time);
     const uint32_t elapsed = time - s_intervalStart;
     if (elapsed < LogIntervalUs)
-        return;
+        return false;
 
     uint32_t sums[CounterCount];
     for (int i = 0; i < CounterCount; ++i)
@@ -633,18 +949,22 @@ void framePresented(uint32_t drawCalls, uint32_t triangles)
     const uint32_t preemptMax = s_preemptMax.exchange(0, std::memory_order_relaxed);
     const uint32_t gpuBusyCount = s_gpuBusyCount.exchange(0, std::memory_order_relaxed);
     const uint32_t gpuBusySum = s_gpuBusySum.exchange(0, std::memory_order_relaxed);
-    logInfo("perf: %.1f fps | frame %.1f ms (max %.1f) = game %.1f (preempted %.1f) + wait %.1f (fence %.1f) + gil %.1f"
-            " | render %.1f (queue %.1f) | gpu %.1f flip %.1f busy %.1f (%u%%) | %u calls %u tris (peak %u)"
-            " | preempt %.0f/s wait %.2f max %.1f ms",
-            double(frames) * 1000000.0 / double(elapsed), frame, double(s_frameMax) / 1000.0, game,
-            msPerFrame(sums[Preempted], frames), wait,
-            msPerFrame(sums[FenceWait], frames), gil,
-            msPerFrame(sums[Render], frames), msPerFrame(sums[QueueWait], frames),
-            msPerFrame(sums[GpuLatency], frames), msPerFrame(sums[FlipWait], frames),
-            gpuBusyCount ? msPerFrame(gpuBusySum, gpuBusyCount) : 0.0, gpuBusyCount * 100 / frames,
-            s_drawCalls / frames, s_triangles / frames, s_peakTriangles,
-            double(preempts) * 1000000.0 / double(elapsed), preempts ? msPerFrame(preemptSum, preempts) : 0.0,
-            double(preemptMax) / 1000.0);
+    Line line;
+    line.append("perf: %.1f fps | frame %.1f ms (max %.1f) = game %.1f (preempted %.1f) + wait %.1f (fence %.1f) + gil "
+                "%.1f | render %.1f (queue %.1f) | gpu %.1f flip %.1f busy %.1f (%u%%) | %u calls %u tris (peak %u)"
+                " | preempt %.0f/s wait %.2f max %.1f ms",
+                double(frames) * 1000000.0 / double(elapsed), frame, double(s_frameMax) / 1000.0, game,
+                msPerFrame(sums[Preempted], frames), wait,
+                msPerFrame(sums[FenceWait], frames), gil,
+                msPerFrame(sums[Render], frames), msPerFrame(sums[QueueWait], frames),
+                msPerFrame(sums[GpuLatency], frames), msPerFrame(sums[FlipWait], frames),
+                gpuBusyCount ? msPerFrame(gpuBusySum, gpuBusyCount) : 0.0, gpuBusyCount * 100 / frames,
+                s_drawCalls / frames, s_triangles / frames, s_peakTriangles,
+                double(preempts) * 1000000.0 / double(elapsed), preempts ? msPerFrame(preemptSum, preempts) : 0.0,
+                double(preemptMax) / 1000.0);
+    appendLists(line);
+    logInfo("%s", line.text);
+    logQuery(frames);
     logBlocking(elapsed, frames);
     logAudio(frames);
     if (Reporter reporter = s_reporter.load(std::memory_order_acquire))
@@ -655,6 +975,7 @@ void framePresented(uint32_t drawCalls, uint32_t triangles)
     s_drawCalls = 0;
     s_triangles = 0;
     s_peakTriangles = 0;
+    return true;
 }
 
 void setReporter(Reporter reporter)

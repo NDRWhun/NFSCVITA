@@ -1,6 +1,13 @@
 // Characters at shader 1 (UCAP main_1_1, vs_1_1). Registers: camBlendMatrices c0-c63, WorldViewProj c64-c67,
 // cavPcaWeightsX/Y/Z c68-c79. The position is rebuilt from the four PCA coordinate sets and skinned by three bones
 // (blended in the order y, x, z); only the texture coordinate is passed on, the one input the pixel shader reads.
+// GPU: c64-c67 hold the world matrix (clip position: transform.h).
+
+#ifdef GPU
+#include "transform.h"
+#else
+#define BLOCK
+#endif
 
 // Sum of the four PCA dot products of an axis, in order (registers first..first+3).
 float pca(float4 uC[80], int first, float4 t[4])
@@ -16,7 +23,7 @@ void main(
     float4 aTex2,
     float4 aTex3,
     float4 aTex4,
-    uniform float4 uC[80],
+    uniform float4 uC[80] BLOCK,
     float4 out vPosition : POSITION,
     float2 out vTex0 : TEXCOORD0)
 {
@@ -31,6 +38,11 @@ void main(
         m[i] = uC[i + bone.z] * aWeight.z + b;
     }
     float4 skinned = float4(dot(p, m[0]), dot(p, m[1]), dot(p, m[2]), dot(p, m[3]));
+#ifdef GPU
+    float4 gw[4] = { uC[64], uC[65], uC[66], uC[67] };
+    vPosition = gtClip(skinned, gw);
+#else
     vPosition = float4(dot(skinned, uC[64]), dot(skinned, uC[65]), dot(skinned, uC[66]), dot(skinned, uC[67]));
+#endif
     vTex0 = aTex0;
 }

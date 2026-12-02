@@ -46,6 +46,8 @@ public:
     static void setUseLog(void (*log)());
     // Logs the guest memory in use now (and calls the use log).
     static void logInUse();
+    // Guest memory in use as a hang watchdog line: no lock, so the count may be a moment old.
+    static void watchInUse();
 
     static void fillDebugGraph(x86::reg16* graph);
     static void fillDebugGraph(x86::reg32* graph);

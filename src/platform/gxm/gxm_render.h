@@ -4,26 +4,45 @@
 // Direct3D frames on SceGxm (platform/render.h): GPU memory, resources, frame slots (game thread) and the
 // drawing of a frame's scenes (render thread). Used by gxm_device.cpp.
 
+#include <platform/gxm.h>
+#include <platform/perf.h>
 #include <platform/render.h>
 #include <platform/sync.h>
 #include <psp2/gxm.h>
 #include <psp2/kernel/sysmem.h>
 #include <atomic>
 #include <cstdint>
+#include <initializer_list>
 #include <map>
 #include <unordered_map>
 #include <vector>
 
 namespace pf { namespace gxm {
 
-// Sub-allocates GPU-mapped memory blocks (first fit, coalescing free list); game thread only.
+// A GPU-mapped memory block. Main memory is taken only while MainHeadroom bytes of it stay free for thread stacks
+// and kernel objects; false when the kind of memory has no room.
+bool allocBlock(const char* name, SceKernelMemBlockType type, uint32_t size, uint32_t attributes, SceUID* uid,
+                uint8_t** base);
+void freeBlock(SceKernelMemBlockType type, SceUID uid, uint8_t* base, uint32_t size);
+// Bytes of a block of at least size bytes of that kind of memory.
+uint32_t blockBytes(SceKernelMemBlockType type, uint32_t size);
+// Blocks of allocBlock that exist now, by kind of memory.
+void blockCounts(MemoryCounts* counts);
+
+// Sub-allocates GPU-mapped memory blocks (first fit, coalescing free list); game thread only. A new block is taken
+// from the kinds of memory in the order given: a whole chunk from the first with room, else just enough.
 class GpuHeap
 {
 public:
-    GpuHeap(const char* name, SceKernelMemBlockType type, uint32_t chunkSize, uint32_t attributes);
+    GpuHeap(const char* name, std::initializer_list<SceKernelMemBlockType> types, uint32_t chunkSize,
+            uint32_t attributes);
     ~GpuHeap();
     void* allocate(uint32_t size, uint32_t alignment);   // null when no block can be added
     void free(void* pointer);
+    // Adds whole chunks until the heap holds at least bytes (or no block can be added).
+    void reserve(uint32_t bytes);
+    uint32_t used() const { return m_usedBytes.load(std::memory_order_relaxed); }
+    uint32_t held() const { return m_heldBytes.load(std::memory_order_relaxed); }
 
 private:
     struct Chunk
@@ -31,19 +50,22 @@ private:
         SceUID                          uid;
         uint8_t*                        base;
         uint32_t                        size;
+        SceKernelMemBlockType           type;
         std::map<uint32_t, uint32_t>    holes;      // offset -> size
     };
     bool addChunk(uint32_t minimum);
 
     const char*                         m_name;
-    SceKernelMemBlockType               m_type;
+    std::vector<SceKernelMemBlockType>  m_types;
     uint32_t                            m_chunkSize;
     uint32_t                            m_attributes;
     std::vector<Chunk*>                 m_chunks;
     std::unordered_map<void*, std::pair<Chunk*, uint32_t>> m_used;   // pointer -> chunk, size
+    std::atomic<uint32_t>               m_usedBytes{0};
+    std::atomic<uint32_t>               m_heldBytes{0};
 };
 
-// GPU-read memory (MAIN_NC) for what frames in flight read: chunks are reused once every frame that used them is
+// GPU-read memory (allocBlock) for what frames in flight read: chunks are reused once every frame that used them is
 // finished. One thread uses a pool.
 class FramePool
 {
@@ -61,9 +83,10 @@ public:
 private:
     struct Chunk
     {
-        SceUID      uid;
-        uint8_t*    base;
-        uint32_t    size, used, lastUse;
+        SceUID                  uid;
+        uint8_t*                base;
+        uint32_t                size, used, lastUse;
+        SceKernelMemBlockType   type;
     };
     int freeChunk(uint32_t minimum);
 
@@ -140,6 +163,7 @@ public:
     void release(render::TextureStorage* texture);
     void release(render::DepthStorage* depth);
     void release(render::BufferStorage* buffer);
+    MemoryCounts memoryCounts() const;
 
     // Render thread. Back buffer scenes go to the display surface when the frame's back buffer has the display
     // size, or when stretchDirect (the back buffer fills the display, no gamma) and none of them uses depth;
@@ -154,6 +178,16 @@ public:
                    bool stretchDirect);
     SceGxmNotification* doneNotification(const render::Frame& frame);
     uint32_t vblanks(const render::Frame& frame) const;
+
+    // Setting render_phases (perf_log): perf::now() at the end of the last drawFrame's steps, and the shader programs
+    // and render targets it created.
+    struct DrawTimes
+    {
+        uint32_t    planned, programs, sorted, recorded, scenes;
+        uint32_t    programsCreated, programUs, programMaxUs, targetsCreated;
+    };
+    void timeDraws(bool on) { m_timeDraws = on; }
+    const DrawTimes& drawTimes() const { return m_drawTimes; }
 
 private:
     struct Slot
@@ -208,12 +242,25 @@ private:
         void*       object;
         uint32_t    after;          // freed once this frame is finished
     };
+    // A run of a constant block copied into a default uniform buffer as is (float offsets).
+    struct UniformCopy
+    {
+        uint16_t    to, from, count;
+    };
+    // How a program's constant block goes into its default uniform buffer: copies when every field is stored as
+    // its floats in order (checked against sceGxmSetUniformDataF at start), else none and direct is false.
+    struct UniformLayout
+    {
+        std::vector<UniformCopy>        copies;
+        bool                            direct = false;
+    };
     struct VertexProgram
     {
         SceGxmShaderPatcherId           id = nullptr;
         const SceGxmProgram*            program = nullptr;
         std::vector<const SceGxmProgramParameter*> fields;
         uint32_t                        uniformBytes = 0;   // default uniform buffer
+        UniformLayout                   layout;
     };
     struct FragmentProgram
     {
@@ -223,6 +270,7 @@ private:
         uint32_t                        uniformBytes = 0;
         unsigned int                    units[render::MaxSamplers] = {};
         bool                            owned = false;      // registered here (not a copy of another entry)
+        UniformLayout                   layout;
     };
     enum
     {
@@ -252,6 +300,7 @@ private:
         render::DrawState       last;
         bool                    valid = false;
         uint32_t                vertexConstants = 0, fragmentConstants = 0;
+        const void*             view = nullptr;     // the view block bound (GPU transform programs)
         uint16_t                viewport = 0xffff;
         const VertexEntry*      vertex = nullptr;
         const FragmentEntry*    fragment = nullptr;
@@ -267,6 +316,25 @@ private:
             depth = d;
         }
     };
+    // A texture descriptor with a sampler's modes, kept for the frame being recorded (setting gxm_fast).
+    struct CachedTexture
+    {
+        const render::TextureStorage*   texture;
+        render::Sampler                 sampler;
+        bool                            valid;
+        SceGxmTexture                   gxm;
+    };
+    enum
+    {
+        TextureCacheSize = 128
+    };
+    // gxm_fast counts of a recorder: precomputed states built and kept, and with shadow_gxm the comparisons.
+    struct FastStats
+    {
+        uint64_t    vertexBuilt = 0, vertexKept = 0, fragmentBuilt = 0, fragmentKept = 0;
+        uint64_t    textureHits = 0, textureMisses = 0;
+        uint64_t    blocks = 0, blocksDiffer = 0, textures = 0, texturesDiffer = 0;
+    };
     // A thread that records draws: its context and the memory of its precomputed objects.
     struct Recorder
     {
@@ -274,6 +342,8 @@ private:
         ContextState            state;
         FramePool               data{"gxm_draws", 512 * 1024};
         HostArena               words;
+        CachedTexture           textures[TextureCacheSize] = {};
+        FastStats               stats;
     };
     // A thread recording command lists: a deferred context and the pools its memory callbacks draw from.
     struct Worker
@@ -286,6 +356,11 @@ private:
         void*                   hostMem = nullptr;
         uint32_t                frame = 0;      // frame its pools were begun for
         Thread*                 thread = nullptr;
+        std::atomic<bool>       active{false};  // in runJobs: claiming or recording ranges
+        int                     priority = 0;   // a helper lowered by gxm_list_priority: its priority, else 0
+        bool                    raised = false; // render thread: set to ListWorkerPriority for the current wait
+        const char*             perfName = nullptr;
+        std::atomic<uint32_t>   ranges{0};      // ranges recorded in the current frame
     };
     // A range of a scene's draws recorded into one command list.
     struct Job
@@ -304,6 +379,14 @@ private:
     static bool finished(void* self, uint32_t frameIndex);
     // Patched programs of every draw (render thread; creates them on first use).
     void preparePrograms(const render::Frame& frame);
+    // The frame's view blocks copied into GPU-read memory of the immediate context's pool (render thread).
+    void prepareViews(const render::Frame& frame);
+    // The view block a draw binds: null for programs without one.
+    const void* viewBuffer(const render::DrawCall& d, const render::VertexProgramInfo& info) const
+    {
+        return info.roles && d.state.view && d.state.view <= m_viewBuffers.size() ? m_viewBuffers[d.state.view - 1]
+                                                                                  : nullptr;
+    }
     void draw(Recorder& recorder, const render::Frame& frame, uint32_t index);
     void drawPrecomputed(Recorder& recorder, const render::Frame& frame, uint32_t index);
     void setFixedState(ContextState& c, SceGxmContext* context, const render::Frame& frame, const render::DrawCall& d,
@@ -311,6 +394,15 @@ private:
     SceGxmTexture samplerTexture(const render::DrawState& s, uint32_t i) const;
     void upload(void* buffer, const render::UniformField* fields, uint8_t count,
                 const std::vector<const SceGxmProgramParameter*>& parameters, const float* constants);
+    // gxm_fast: the descriptor from the recorder's cache, the block through the program's copies.
+    SceGxmTexture cachedTexture(Recorder& recorder, const render::DrawState& s, uint32_t i);
+    void uploadBlock(Recorder& recorder, void* buffer, uint32_t bytes, const UniformLayout& layout,
+                     const render::UniformField* fields, uint8_t count,
+                     const std::vector<const SceGxmProgramParameter*>& parameters, const float* constants);
+    static UniformLayout uniformLayout(const render::UniformField* fields, uint8_t count,
+                                       const std::vector<const SceGxmProgramParameter*>& parameters, uint32_t bytes);
+    void beginRecording(Recorder& recorder);
+    void logFastStats();
     // Command lists (setting gxm_lists): workers on the render core, core 3 and core 2 record the frame's scenes in
     // ranges; the immediate context executes the lists in order.
     void initLists();
@@ -323,6 +415,7 @@ private:
     static void* fragmentMemory(void* worker, SceSize requested, SceSize* size);
     bool recordLists(const render::Frame& frame);
     void runJobs(Worker& worker);
+    perf::ListWait waitJobs(uint32_t count);
     bool recordJob(Worker& worker, const render::Frame& frame, const Job& job);
 
     SceGxmContext*          m_context = nullptr;
@@ -338,6 +431,7 @@ private:
     SceUID                  m_arenaUid = -1;
     Texture*                m_black = nullptr;          // read by samplers without a texture
     bool                    m_tiledTargets = true;      // setting tiled_targets (0: 2D targets of one level linear)
+    bool                    m_cubeLayout = true;        // setting cube_layout (0: cube faces packed, the old layout)
 
     VertexProgram           m_vertexPrograms[render::VpCount];
     FragmentProgram         m_fragmentPrograms[render::FpCount][Variants];
@@ -348,8 +442,12 @@ private:
 
     // Render thread (and workers, read only while they record).
     std::atomic<bool>           m_precomputed{true};    // precomputed states and draws (setting gxm_precomputed)
+    bool                        m_fast = false;         // setting gxm_fast
+    bool                        m_shadowFast = false;   // setting shadow_gxm
+    uint32_t                    m_fastFrames = 0;
     Recorder                    m_main;                 // the immediate context
     std::vector<DrawPrograms>   m_programs;             // per draw of the frame being drawn
+    std::vector<const void*>    m_viewBuffers;          // the frame's view blocks in GPU-read memory
     std::vector<uint8_t>        m_halfTarget;           // per draw: its scene's target stores half floats
     std::vector<ScenePlan>      m_plan;
     std::vector<uint32_t>       m_order;                // draw indices of the scenes, carried clears first
@@ -358,16 +456,22 @@ private:
     std::vector<uint32_t>       m_held;                 // sortScene: alpha-tested draws not placed yet
     std::vector<uint32_t>       m_opaque;               // opaqueFirst: opaque draws not placed yet
     SortStats                   m_sortStats;
+    bool                        m_timeDraws = false;    // setting render_phases
+    DrawTimes                   m_drawTimes = {};
+    void programCreated(uint32_t microseconds);
 
     // Command lists. m_workers[0] is the render thread's own deferred context.
     std::vector<Worker*>        m_workers;
-    Mutex*                      m_jobLock = nullptr;
-    CondVar*                    m_jobsDone = nullptr;
-    Semaphore*                  m_wake = nullptr;
-    std::vector<Job>            m_jobs;                 // guarded by m_jobLock while workers run
+    Semaphore*                  m_wake = nullptr;       // helpers: ranges to claim
+    Semaphore*                  m_jobsDone = nullptr;   // render thread: the frame's last range is done
+    std::vector<Job>            m_jobs;                 // written by the render thread while no range can be claimed
     const render::Frame*        m_jobFrame = nullptr;
-    uint32_t                    m_nextJob = 0, m_doneJobs = 0;
-    bool                        m_stop = false;
+    uint32_t                    m_generation = 0;
+    // Ranges are claimed by compare and swap: generation << 32 | next range << 16 | range count.
+    std::atomic<uint64_t>       m_claim{0};
+    std::atomic<uint32_t>       m_doneJobs{0};
+    std::atomic<int>            m_waiting{0};           // 1: the render thread waits on m_jobsDone
+    std::atomic<bool>           m_stop{false};
 };
 
 }}

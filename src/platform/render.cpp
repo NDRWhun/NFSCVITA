@@ -53,7 +53,7 @@ struct EffectFragment
 const uint8_t Ps1 = ProgramClampConstants;
 const uint8_t Ps1Proj = ProgramClampConstants | ProgramProjectStage0;
 
-const EffectVertex s_effectVertex[VpCount - VpFe] = {
+const EffectVertex s_effectVertex[VpWorldGpu - VpFe] = {
     { "fe_v", 5 }, { "femask_v", 4 }, { "filter_v", 0 }, { "screenfilter_v", 0 }, { "pip_v", 1 }, { "screen_v", 0 },
     { "car_v", 28 }, { "glass_v", 12 }, { "glasslow_v", 5 }, { "carnm_v", 28 }, { "ucap_v", 120 },
     { "world_v", 13, 7, 12, ProgramFog }, { "worldlow_v", 6 }, { "prelit_v", 6, 0, NoBias, ProgramFog },
@@ -64,6 +64,43 @@ const EffectVertex s_effectVertex[VpCount - VpFe] = {
     { "motionblur_v", 0 }, { "carnm1_v", 24, 0, NoBias, ProgramFog }, { "glass1_v", 8, 0, NoBias, ProgramFog },
     { "flare1_v", 7 }, { "road1_v", 10, 0, NoBias, ProgramFog }, { "world1_v", 12, 0, NoBias, ProgramFog },
     { "worldnm1_v", 11, 0, NoBias, ProgramFog }, { "ucap1_v", 80 },
+};
+
+// GPU transform programs in enum order: the program each replaces, its name, the first WorldViewProj register and
+// the roles besides RoleWorldViewProj.
+struct GpuVertex
+{
+    uint8_t     program;
+    const char* name;
+    uint8_t     worldRegister;
+    uint8_t     roles;
+};
+
+const GpuVertex s_gpuVertex[VpCount - VpWorldGpu] = {
+    { VpWorld, "worldgpu_v", 0, RoleWorld | RoleWorldTranspose },
+    { VpWorldLow, "worldlowgpu_v", 0, 0 },
+    { VpPrelit, "prelitgpu_v", 0, 0 },
+    { VpSky, "skygpu_v", 0, 0 },
+    { VpWorldNormalMap, "worldnmgpu_v", 0, RoleWorld | RoleWorldTranspose },
+    { VpRoad, "roadgpu_v", 0, RoleEye },
+    { VpWorldBone, "worldbonegpu_v", 64, RoleEye },
+    { VpWater, "watergpu_v", 0, 0 },
+    { VpGhost, "ghostgpu_v", 0, RoleWorldView | RoleEye },
+    { VpCaster, "castergpu_v", 0, 0 },
+    { VpCasterDepth, "casterdepthgpu_v", 0, 0 },
+    { VpDepth, "depthgpu_v", 0, 0 },
+    { VpDepthSkinned, "depthskinnedgpu_v", 64, 0 },
+    { VpCar, "cargpu_v", 10, 0 },
+    { VpGlass, "glassgpu_v", 0, RoleWorld | RoleEye },
+    { VpGlassLow, "glasslowgpu_v", 0, 0 },
+    { VpCarNormalMap, "carnmgpu_v", 10, 0 },
+    { VpUcap, "ucapgpu_v", 112, 0 },
+    { VpCarNormalMap1, "carnm1gpu_v", 10, 0 },
+    { VpGlass1, "glass1gpu_v", 0, RoleEye },
+    { VpRoad1, "road1gpu_v", 0, RoleHeadlight },
+    { VpWorld1, "world1gpu_v", 0, RoleHeadlight },
+    { VpWorldNormalMap1, "worldnm1gpu_v", 0, RoleHeadlight },
+    { VpUcap1, "ucap1gpu_v", 64, RoleEye },
 };
 
 const EffectFragment s_effectFragment[FpCount - FpFe] = {
@@ -95,12 +132,12 @@ const EffectFragment s_effectFragment[FpCount - FpFe] = {
     { "glasslow_f", 1, 0, 0, NoVolume },
     { "carnm_f", 3, 8, ProgramFog, NoVolume },
     { "ucap_f", 2, 11, 0, NoVolume },
-    { "world_f", 1, 7, 0, NoVolume },
+    { "world_f", 1, 7, ProgramVertexRegisters, NoVolume },
     { "modulate_f", 1, 0, 0, NoVolume },
     { "prelit_f", 1, 0, 0, NoVolume },
     { "fefog_f", 1, 0, Ps1Proj, NoVolume },
-    { "worldnm_f", 3, 7, 0, NoVolume },
-    { "road_f", 4, 4, 0, NoVolume },
+    { "worldnm_f", 3, 7, ProgramVertexRegisters, NoVolume },
+    { "road_f", 4, 4, ProgramVertexRegisters, NoVolume },
     { "texture_f", 1, 0, 0, NoVolume },
     { "color_f", 0, 0, 0, NoVolume },
     { "water_f", 3, 7, 0, NoVolume },
@@ -148,7 +185,7 @@ struct Tables
         vertex[VpFixedScreen] = { "ff_screen_v", FLOATS(FixedVertexConstants), COUNT(s_fixedVertex), s_fixedVertex,
                                   0, 0, NoBias, 0, 0, 0 };
         vertex[VpClear] = { "clearz_v", 0, 0, nullptr, 0, 0, NoBias, 0, 0, 0 };
-        for (int i = 0; i < VpCount - VpFe; ++i)
+        for (int i = 0; i < VpWorldGpu - VpFe; ++i)
         {
             const EffectVertex& e = s_effectVertex[i];
             UniformField* fields = vertexFields[i];
@@ -174,6 +211,19 @@ struct Tables
             }
             vertex[VpFe + i] = { e.name, floats, count, fields, e.registers, e.pixelRegisters, e.biasRegister,
                                  e.flags, pixel, fog };
+        }
+        for (int v = 0; v < VpWorldGpu; ++v)
+            vertex[v].cpuProgram = uint8_t(v);
+        for (int i = 0; i < VpCount - VpWorldGpu; ++i)
+        {
+            const GpuVertex& g = s_gpuVertex[i];
+            VertexProgramInfo& info = vertex[VpWorldGpu + i];
+            info = vertex[g.program];
+            info.name = g.name;
+            info.roles = uint8_t(RoleWorldViewProj | g.roles);
+            info.worldRegister = g.worldRegister;
+            info.cpuProgram = g.program;
+            vertex[g.program].gpuProgram = uint8_t(VpWorldGpu + i);
         }
         fragment[FpFixedColor] = fixed("ff_color_f", 0);
         fragment[FpFixedTexture] = fixed("ff_tex_f", 1);

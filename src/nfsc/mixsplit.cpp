@@ -268,7 +268,7 @@ void join(win32::WinApplication* app, x86::CPU& cpu)
 // game and display threads: it takes the idle time of cores 0 and 2, and core 1 while the DAC thread waits for it.
 Worker* createWorker(win32::WinApplication* app, const x86::CPU& cpu)
 {
-    const bool core3 = pf::cores::hasCore3();
+    const bool core3 = pf::cores::core3For(pf::cores::UseMixwork);
     const int mask = core3 ? pf::Thread::Cpu3 : pf::Thread::CpuAll;
     const int priority = core3 ? sceKernelGetThreadCurrentPriority() : win32::scheduler::hostPriorityOf(0) + 1;
     s_workerPriority.store(priority, std::memory_order_relaxed);

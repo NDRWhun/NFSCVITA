@@ -3,14 +3,19 @@
 
 #include <winapi/d3d9_internal.h>
 #include <winapi/d3d9_direct.h>
+#include <winapi/d3d9_native.h>
 #include <platform/config.h>
 #include <platform/gxm.h>
+#include <platform/layers.h>
 #include <platform/log.h>
 #include <platform/perf.h>
 #include <platform/watchdog.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
+#include <cstring>
 
 namespace win32 { namespace d3d9
 {
@@ -320,8 +325,89 @@ render::Frame* Device::frame(WinApplication* app, x86::CPU& cpu)
         m_sceneOpen = false;
         m_frameFull = false;
         m_stream = &frameStream(m_frame->index);
+        beginCapture();
+        for (uint32_t slot = 0; slot < ViewSlots; ++slot)
+        {
+            if (m_viewValid[slot])
+                recordView(slot);
+        }
     }
     return m_frame;
+}
+
+void Device::setView(uint32_t slot, const float* registers)
+{
+    if (slot >= ViewSlots)
+        return;
+    if (m_viewValid[slot] && m_frame && m_viewFrame[slot] == m_frame->index
+        && memcmp(m_views[slot], registers, sizeof(m_views[slot])) == 0)
+        return;
+    memcpy(m_views[slot], registers, sizeof(m_views[slot]));
+    m_viewValid[slot] = true;
+    m_viewFrame[slot] = 0;
+    recordView(slot);
+}
+
+void Device::recordView(uint32_t slot)
+{
+    if (!m_stream)
+        return;
+    uint32_t* w = m_stream->append(1 + render::ViewRegisters * 4);
+    w[0] = CmdView | slot << 8;
+    memcpy(w + 1, m_views[slot], sizeof(m_views[slot]));
+    m_viewFrame[slot] = m_frame->index;
+}
+
+namespace
+{
+
+// A capture request (requestCapture): 0 none, else 1 + turns, set after the name.
+std::atomic<uint32_t> s_captureRequest{0};
+char s_captureName[40];
+
+}
+
+void Device::beginCapture()
+{
+    if (m_transformSetting < 0)
+        m_transformSetting = std::min(std::max(pf::Config::getInt("gpu_transform", 1), 0), 1);
+    const uint32_t request = s_captureRequest.load(std::memory_order_acquire);
+    if (request && !m_captureFrames)
+    {
+        memcpy(m_captureName, s_captureName, sizeof(m_captureName));
+        m_captureTurns = request == 2;
+        m_captureFrames = m_captureTurns ? 3 : 1;
+        m_captureIndex = 0;
+        s_captureRequest.store(0, std::memory_order_release);
+    }
+    m_transformMode = m_transformSetting;
+    m_frame->capture[0] = 0;
+    if (!m_captureFrames)
+        return;
+    if (m_captureTurns)
+    {
+        m_transformMode = m_captureIndex == 1 ? 1 : 0;
+        snprintf(m_frame->capture, sizeof(m_frame->capture), "%s_%c", m_captureName, char('a' + m_captureIndex));
+    }
+    else
+    {
+        snprintf(m_frame->capture, sizeof(m_frame->capture), "%s", m_captureName);
+    }
+    ++m_captureIndex;
+    --m_captureFrames;
+}
+
+namespace direct
+{
+
+void requestCapture(const char* name, bool turns)
+{
+    if (s_captureRequest.load(std::memory_order_acquire))
+        return;
+    snprintf(s_captureName, sizeof(s_captureName), "%s", name);
+    s_captureRequest.store(turns ? 2 : 1, std::memory_order_release);
+}
+
 }
 
 // Hands the recorded frame to the device, with the gamma ramp it is shown through (8 bits a channel).
@@ -348,6 +434,27 @@ void Device::submit()
         pf::perf::displayWait(pf::perf::DisplaySubmit, pf::perf::now() - start);
     m_frame = nullptr;
     m_stream = nullptr;
+}
+
+void Device::recordDirty()
+{
+    if (m_stateDirty)
+    {
+        recordWords(CmdFixedState, static_cast<const FixedState*>(&m_state), sizeof(FixedState) / 4);
+        m_stateDirty = false;
+    }
+    if (m_constantsDirty)
+    {
+        for (int pixel = 0; pixel < 2; ++pixel)
+        {
+            const uint32_t registers = pixel ? PixelFloatConstants : VertexFloatConstants;
+            uint32_t* w = m_stream->append(2 + 4 * registers);
+            w[0] = CmdConstants | uint32_t(pixel) << 8;
+            w[1] = registers;
+            memcpy(w + 2, pixel ? m_psFloat : m_vsFloat, 16 * registers);
+        }
+        m_constantsDirty = false;
+    }
 }
 
 void Device::record(uint32_t header, DWORD value)
@@ -482,23 +589,9 @@ HRESULT Device::draw(WinApplication* app, x86::CPU& cpu, DWORD type, UINT primit
         m_frameFull = true;
         return D3D_OK;
     }
-    if (m_stateDirty)
-    {
-        recordWords(CmdFixedState, static_cast<const FixedState*>(&m_state), sizeof(FixedState) / 4);
-        m_stateDirty = false;
-    }
-    if (m_constantsDirty)
-    {
-        for (int pixel = 0; pixel < 2; ++pixel)
-        {
-            const uint32_t registers = pixel ? PixelFloatConstants : VertexFloatConstants;
-            uint32_t* w = m_stream->append(2 + 4 * registers);
-            w[0] = CmdConstants | uint32_t(pixel) << 8;
-            w[1] = registers;
-            memcpy(w + 2, pixel ? m_psFloat : m_vsFloat, 16 * registers);
-        }
-        m_constantsDirty = false;
-    }
+    recordDirty();
+    if (m_effectPass && native::sameCheck())
+        m_effectPass->checkHeld();
 
     render::DrawCall& d = f->draws[f->drawCount];
     d.vertices = vertices;
@@ -533,6 +626,7 @@ HRESULT Device::draw(WinApplication* app, x86::CPU& cpu, DWORD type, UINT primit
     if (indexStorage)
         indexStorage->lastUse = f->index;
     m_lastDraw = f->drawCount;
+    pf::layers::count(pf::layers::CountDeviceDraws);
 #if NFSC_RENDER_CHECK
     checkConstants();
 #endif
@@ -678,6 +772,122 @@ void Device::recordNativeCheck(uint32_t draw, const NativeGeometry& geometry, co
     if (native.fragmentFloats)
         memcpy(w + 1 + words + native.vertexFloats, native.fragmentConstants, 4 * native.fragmentFloats);
 }
+
+uint32_t* Device::compactDraw(WinApplication* app, x86::CPU& cpu, const NativeGeometry& geometry,
+                              const EffectDraw& programs, const render::TextureStorage* const* textures,
+                              uint16_t states, uint16_t ranges, uint32_t tailWords, bool first)
+{
+    render::Frame* f = frame(app, cpu);
+    recordDirty();
+    if (first)
+        *m_stream->append(1) = CmdCompactBegin;
+    uint32_t index = NoDraw;
+    render::Scene* s = geometry.call.count && !m_frameFull ? scene() : nullptr;
+    if (s && f->drawCount == f->drawCapacity)
+    {
+        pf::logError("d3d9: frame %u: draw limit reached, draws dropped", f->index);
+        m_frameFull = true;
+        s = nullptr;
+    }
+    if (s)
+    {
+        index = f->drawCount;
+        render::DrawCall& d = f->draws[index];
+        d.vertices = geometry.call.vertices;
+        d.indices = geometry.call.indices;
+        d.count = geometry.call.count;
+        d.vertexCount = geometry.call.vertexCount;
+        const D3DVIEWPORT9& vp = m_state.viewport;
+        d.viewport = viewportIndex(*f, render::Viewport{ float(vp.X), float(vp.Y), float(vp.Width), float(vp.Height),
+                                                         vp.MinZ, vp.MaxZ });
+        geometry.vertexStorage->lastUse = f->index;
+        geometry.indexStorage->lastUse = f->index;
+        m_lastDraw = index;
+        ++m_drawSerial;
+        ++f->drawCount;
+        s->drawCount = f->drawCount - s->firstDraw;
+    }
+    const uint32_t textureWords = textures ? CompactTextureWords : 0;
+    uint32_t* w = m_stream->append(1 + sizeof(CompactDrawRecord) / 4 + textureWords + tailWords);
+    w[0] = CmdCompactDraw;
+    CompactDrawRecord& r = *reinterpret_cast<CompactDrawRecord*>(w + 1);
+    r.draw = index;
+    r.programs = programs;
+    r.layout = geometry.layout;
+    r.primitive = geometry.primitive;
+    r.textures = textures ? 1 : 0;
+    r.pad = 0;
+    r.states = states;
+    r.ranges = ranges;
+    r.vertexStorage = geometry.vertexStorage;
+    uint32_t* tail = w + 1 + sizeof(CompactDrawRecord) / 4;
+    if (textures)
+    {
+        memcpy(tail, textures, sizeof(void*) * render::MaxSamplers);
+        for (uint32_t i = 0; i < render::MaxSamplers; ++i)
+        {
+            if (textures[i])
+                const_cast<render::TextureStorage*>(textures[i])->lastUse = f->index;
+        }
+    }
+    return tail + textureWords;
+}
+
+void Device::compactEnd()
+{
+    if (m_stream)
+        *m_stream->append(1) = CmdCompactEnd;
+}
+
+#if NFSC_RENDER_CHECK
+bool Device::compactCheckBegin()
+{
+    if (!m_stream)
+        return false;
+    recordDirty();
+    *m_stream->append(1) = CmdCompactBegin | CompactCheck << 8;
+    return true;
+}
+
+uint32_t* Device::compactCheck(uint32_t draw, const NativeGeometry& geometry, const EffectDraw& programs,
+                               const render::TextureStorage* const* textures, uint16_t states, uint16_t ranges,
+                               uint32_t tailWords)
+{
+    if (!m_stream)
+        return nullptr;
+    const uint32_t textureWords = textures ? CompactTextureWords : 0;
+    uint32_t* w = m_stream->append(1 + sizeof(CompactCheckRecord) / 4 + textureWords + tailWords);
+    w[0] = CmdCompactDraw | CompactCheck << 8;
+    CompactCheckRecord& r = *reinterpret_cast<CompactCheckRecord*>(w + 1);
+    r.compact.draw = draw;
+    r.compact.programs = programs;
+    r.compact.layout = geometry.layout;
+    r.compact.primitive = geometry.primitive;
+    r.compact.textures = textures ? 1 : 0;
+    r.compact.pad = 0;
+    r.compact.states = states;
+    r.compact.ranges = ranges;
+    r.compact.vertexStorage = geometry.vertexStorage;
+    r.vertices = geometry.call.vertices;
+    r.indices = geometry.call.indices;
+    r.count = geometry.call.count;
+    r.vertexCount = geometry.call.vertexCount;
+    uint32_t* tail = w + 1 + sizeof(CompactCheckRecord) / 4;
+    if (textures)
+        memcpy(tail, textures, sizeof(void*) * render::MaxSamplers);
+    return tail + textureWords;
+}
+
+void Device::compactCheckEnd(const void* pass, bool valid)
+{
+    if (!m_stream)
+        return;
+    const uint32_t words = sizeof(void*) / 4;
+    uint32_t* w = m_stream->append(1 + words);
+    w[0] = CmdCompactEnd | (CompactCheck | (valid ? CompactValid : 0)) << 8;
+    memcpy(w + 1, &pass, sizeof(void*));
+}
+#endif
 
 VertexDeclaration* Device::fvfDeclaration(DWORD fvf)
 {
@@ -2081,8 +2291,10 @@ uint64_t Device::setConstants(bool pixel, uint32_t first, const float* values, u
         ++begin;
     while (end > begin && sameWords(bank + 4 * (first + end - 1), values + 4 * (end - 1), 4))
         --end;
+    pf::layers::count(pf::layers::CountConstants);
     if (begin == end)
         return stamp;
+    pf::layers::count(pf::layers::CountConstantRegisters, end - begin);
     copyRegisters(bank + 4 * (first + begin), values + 4 * begin, end - begin);
     if (!m_stream)
     {

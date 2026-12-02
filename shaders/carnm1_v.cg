@@ -2,7 +2,13 @@
 // WorldViewProj c10-c13, cvFogValue c14, cfFogEnable c15, cvLocalEyePos c16, cvDiffuseMin c17, cvDiffuseRange c18,
 // cvEnvmapMin c19, cvEnvmapRange c20, cvPowers c21, cvClampAndScales c22, cvFlakes c23. Outputs: the harmonic diffuse
 // colour, the envmap colour with the flake factor, the texture coordinate and the fog (uFog: colour, enable) as
-// TEXCOORD2 = (fog colour * (1 - factor), factor).
+// TEXCOORD2 = (fog colour * (1 - factor), factor). GPU: c10-c13 hold the world matrix (clip position: transform.h).
+
+#ifdef GPU
+#include "transform.h"
+#else
+#define BLOCK
+#endif
 
 // The lit instruction's z: x > 0 and y > 0 ? y^w (w clamped to +-127.9961) : 0.
 float litZ(float x, float y, float w)
@@ -20,8 +26,8 @@ void main(
     float4 aPosition,
     float3 aNormal,
     float2 aTex0,
-    uniform float4 uC[24],
-    uniform float4 uFog,
+    uniform float4 uC[24] BLOCK,
+    uniform float4 uFog BLOCK,
     float4 out vPosition : POSITION,
     float4 out vColor : COLOR0,
     float4 out vColor1 : COLOR1,
@@ -29,8 +35,14 @@ void main(
     half4 out vTex2 : TEXCOORD2_HALF)
 {
     float3 n = aNormal;
+#ifdef GPU
+    float4 gw[4] = { uC[10], uC[11], uC[12], uC[13] };
+    vPosition = gtClip(aPosition, gw);
+    float z = vPosition.z;
+#else
     float z = dot(aPosition, uC[12]);
     vPosition = float4(dot(aPosition, uC[10]), dot(aPosition, uC[11]), z, dot(aPosition, uC[13]));
+#endif
     float g = 1.0 - saturate((uC[14].x - z) * uC[14].y);
     float haze = saturate((litZ(g, g, uC[14].w) * uC[14].z) * uC[15].x) * uFog.w;
     vTex2 = half4(uFog.rgb * haze, 1.0 - haze);

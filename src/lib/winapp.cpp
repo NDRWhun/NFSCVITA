@@ -741,20 +741,20 @@ static void logGuestSamples(std::atomic<int>& preemptWaiters, const void* anchor
         pf::sleepMs(10);
     preemptWaiters.fetch_sub(1, std::memory_order_seq_cst);
     s_sampling.store(false, std::memory_order_seq_cst);
-    char text[SampleMax * 56 + 1] = "";
-    int length = 0;
+    static char s_text[SampleMax * 56 + 1];
+    pf::watchdog::Text text(s_text, sizeof(s_text));
     int count = 0;
     for (int i = 0; i < SampleMax; ++i)
     {
         if (!s_sampleReady[i].load(std::memory_order_acquire))
             continue;
         ++count;
-        length += snprintf(text + length, sizeof(text) - length, " thread 0x%x host %p esp 0x%08x;",
-                           unsigned(s_sampleThread[i]), s_sampleHost[i], s_sampleEsp[i]);
+        text.append(" thread 0x%x host %p esp 0x%08x;", unsigned(s_sampleThread[i]), s_sampleHost[i],
+                    s_sampleEsp[i]);
     }
-    pf::logInfo("watchdog: guest code reached %u preemption point(s) in %d ms%s%s (watchReport at %p)",
-                s_samplePoints.load(std::memory_order_relaxed), SampleWaitMs, count ? ":" : ": native code or shims",
-                text, anchor);
+    pf::watchdog::line("watchdog: guest code reached %u preemption point(s) in %d ms%s%s (watchReport at %p)",
+                       s_samplePoints.load(std::memory_order_relaxed), SampleWaitMs,
+                       count ? ":" : ": native code or shims", text.text(), anchor);
 }
 
 // Watchdog thread; the lock fields are read without the lock, so they may be a moment old.
@@ -764,18 +764,18 @@ void WinApplication::watchReport()
     if (!app)
         return;
     const ThreadControl* owner = s_lockOwner.load(std::memory_order_relaxed);
-    SceKernelMutexInfo info;
-    info.size = sizeof(info);
-    const bool known = sceKernelGetMutexInfo(app->m_executionContext->kernelId(), &info) >= 0;
-    pf::logInfo("watchdog: execution lock %s by guest thread 0x%x (kernel owner host 0x%x, %d waiting), depth %d, "
-                "%d preempting thread(s) waiting", s_lockHeld.load(std::memory_order_relaxed) ? "held" : "free",
-                owner ? unsigned(scheduler::guestId(owner)) : 0u, known ? unsigned(info.currentOwnerId) : 0u,
-                known ? info.numWaitThreads : -1, app->m_contextDepth,
-                app->m_preemptWaiters.load(std::memory_order_relaxed));
+    pf::LockState info;
+    const bool known = pf::lockState(app->m_executionContext->kernelId(), &info);
+    pf::watchdog::line("watchdog: execution lock %s by guest thread 0x%x (kernel owner host 0x%x, %d waiting), depth "
+                       "%d, %d preempting thread(s) waiting",
+                       s_lockHeld.load(std::memory_order_relaxed) ? "held" : "free",
+                       owner ? unsigned(scheduler::guestId(owner)) : 0u, known ? unsigned(info.owner) : 0u,
+                       known ? info.waiters : -1, app->m_contextDepth,
+                       app->m_preemptWaiters.load(std::memory_order_relaxed));
     logGuestSamples(app->m_preemptWaiters, reinterpret_cast<const void*>(&WinApplication::watchReport));
     scheduler::logThreads(app, owner);
     Event::logWaiters();
-    MemMap::logInUse();
+    MemMap::watchInUse();
 }
 
 }

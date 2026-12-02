@@ -3,6 +3,7 @@
 #include <platform/watchdog.h>
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/kernel/error.h>
+#include <atomic>
 #include <cstring>
 
 namespace pf
@@ -11,8 +12,93 @@ namespace pf
 namespace
 {
 
+// Objects created and not deleted yet, for syncCounts.
+std::atomic<int> s_threads{0};
+std::atomic<uint32_t> s_stackBytes{0};
+std::atomic<int> s_semaphores{0};
+std::atomic<int> s_mutexes{0};
+std::atomic<int> s_lwMutexes{0};
+std::atomic<int> s_condVars{0};
+
 // Longest kernel wait timeout used, in microseconds.
 const uint32_t MaxTimeoutUs = 0x7fffffff;
+
+// Locks that exist, one per slot, for forEachHeldLock; locks past the last slot are not listed.
+const int TrackedLocks = 256;
+std::atomic<Mutex*> s_trackedMutexes[TrackedLocks];
+std::atomic<LwMutex*> s_trackedLwMutexes[TrackedLocks];
+
+template< typename T >
+void track(std::atomic<T*> (&slots)[TrackedLocks], T* lock)
+{
+    for (std::atomic<T*>& slot : slots)
+    {
+        T* expected = nullptr;
+        if (!slot.load(std::memory_order_relaxed)
+            && slot.compare_exchange_strong(expected, lock, std::memory_order_acq_rel))
+            return;
+    }
+}
+
+template< typename T >
+void untrack(std::atomic<T*> (&slots)[TrackedLocks], T* lock)
+{
+    for (std::atomic<T*>& slot : slots)
+    {
+        T* expected = lock;
+        if (slot.load(std::memory_order_relaxed) == lock
+            && slot.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel))
+            return;
+    }
+}
+
+// SceLibKernel exports these without a declaration in the SDK headers.
+struct LwMutexInfo
+{
+    SceSize     size;
+    SceUID      id;
+    char        name[32];
+    int         attr;
+    void*       work;
+    int         initCount;
+    int         currentCount;
+    SceUID      currentOwnerId;
+    SceUInt32   numWaitThreads;
+};
+static_assert(sizeof(LwMutexInfo) == 0x40, "SceKernelLwMutexInfo size");
+
+extern "C" int sceKernelGetLwMutexInfo(SceKernelLwMutexWork* work, LwMutexInfo* info);
+extern "C" int sceKernelGetLwMutexInfoById(SceUID lwMutexId, LwMutexInfo* info);
+
+void copyName(char (&to)[32], const char* from)
+{
+    memcpy(to, from, sizeof(to));
+    to[sizeof(to) - 1] = 0;
+}
+
+bool mutexState(SceUID id, LockState* state)
+{
+    SceKernelMutexInfo info;
+    info.size = sizeof(info);
+    if (sceKernelGetMutexInfo(id, &info) < 0)
+        return false;
+    copyName(state->name, info.name);
+    state->owner = info.currentOwnerId;
+    state->count = info.currentCount;
+    state->waiters = info.numWaitThreads;
+    state->lightweight = false;
+    return true;
+}
+
+bool lwMutexState(const LwMutexInfo& info, LockState* state)
+{
+    copyName(state->name, info.name);
+    state->owner = info.currentOwnerId;
+    state->count = info.currentCount;
+    state->waiters = int(info.numWaitThreads);
+    state->lightweight = true;
+    return true;
+}
 
 SceUInt timeoutUs(uint32_t milliseconds)
 {
@@ -40,12 +126,16 @@ Mutex::Mutex(const char* name, bool recursive, bool priorityOrder)
     m_name[sizeof(m_name) - 1] = 0;
     if (m_id < 0)
         fatal("sceKernelCreateMutex(%s) failed: 0x%08x", name, m_id);
+    s_mutexes.fetch_add(1, std::memory_order_relaxed);
+    track(s_trackedMutexes, this);
 }
 
 Mutex::~Mutex()
 {
+    untrack(s_trackedMutexes, this);
     sceKernelDeleteMutex(m_id);
     m_id = -1;
+    s_mutexes.fetch_sub(1, std::memory_order_relaxed);
 }
 
 void Mutex::lock()
@@ -81,11 +171,15 @@ LwMutex::LwMutex(const char* name, bool recursive)
                                               nullptr);
     if (result < 0)
         fatal("sceKernelCreateLwMutex(%s) failed: 0x%08x", name, result);
+    s_lwMutexes.fetch_add(1, std::memory_order_relaxed);
+    track(s_trackedLwMutexes, this);
 }
 
 LwMutex::~LwMutex()
 {
+    untrack(s_trackedLwMutexes, this);
     sceKernelDeleteLwMutex(lwWork(m_work));
+    s_lwMutexes.fetch_sub(1, std::memory_order_relaxed);
 }
 
 void LwMutex::lock()
@@ -112,11 +206,13 @@ CondVar::CondVar(const char* name, Mutex& mutex)
 {
     if (m_id < 0)
         fatal("sceKernelCreateCond(%s) failed: 0x%08x", name, m_id);
+    s_condVars.fetch_add(1, std::memory_order_relaxed);
 }
 
 CondVar::~CondVar()
 {
     sceKernelDeleteCond(m_id);
+    s_condVars.fetch_sub(1, std::memory_order_relaxed);
 }
 
 void CondVar::wait()
@@ -145,11 +241,13 @@ Semaphore::Semaphore(const char* name, int initialCount, int maxCount)
 {
     if (m_id < 0)
         fatal("sceKernelCreateSema(%s) failed: 0x%08x", name, m_id);
+    s_semaphores.fetch_add(1, std::memory_order_relaxed);
 }
 
 Semaphore::~Semaphore()
 {
     sceKernelDeleteSema(m_id);
+    s_semaphores.fetch_sub(1, std::memory_order_relaxed);
 }
 
 void Semaphore::wait()
@@ -183,14 +281,30 @@ void Semaphore::post(int count)
         logError("sceKernelSignalSema failed: 0x%08x", result);
 }
 
+// core3_lower: priority steps added for threads on core 3 alone.
+static std::atomic<int> s_core3Lower{0};
+
+static int adjustedPriority(int cpuMask, int priority)
+{
+    const int lower = s_core3Lower.load(std::memory_order_relaxed);
+    if (lower == 0 || cpuMask != Thread::Cpu3)
+        return priority;
+    return priority + lower < Thread::PriorityLowest ? priority + lower : Thread::PriorityLowest;
+}
+
 Thread::Thread(const char* name, Entry entry, void* argument, int priority, uint32_t stackSize, int cpuMask)
-    :   m_id(sceKernelCreateThread(name, &trampoline, priority, stackSize, 0, cpuMask, nullptr))
+    :   m_id(sceKernelCreateThread(name, &trampoline, adjustedPriority(cpuMask, priority), stackSize, 0, cpuMask,
+                                   nullptr))
     ,   m_entry(entry)
     ,   m_argument(argument)
     ,   m_started(false)
+    ,   m_stackSize(stackSize)
+    ,   m_cpuMask(cpuMask)
 {
     if (m_id < 0)
         fatal("sceKernelCreateThread(%s) failed: 0x%08x", name, m_id);
+    s_threads.fetch_add(1, std::memory_order_relaxed);
+    s_stackBytes.fetch_add(stackSize, std::memory_order_relaxed);
 }
 
 Thread::~Thread()
@@ -198,6 +312,8 @@ Thread::~Thread()
     if (m_started)
         join();
     sceKernelDeleteThread(m_id);
+    s_threads.fetch_sub(1, std::memory_order_relaxed);
+    s_stackBytes.fetch_sub(m_stackSize, std::memory_order_relaxed);
 }
 
 void Thread::start()
@@ -238,12 +354,15 @@ static bool changeCpuMask(SceUID id, int cpuMask)
 
 bool Thread::setPriority(int priority)
 {
-    return changePriority(m_id, priority);
+    return changePriority(m_id, adjustedPriority(m_cpuMask, priority));
 }
 
 bool Thread::setCpuMask(int cpuMask)
 {
-    return changeCpuMask(m_id, cpuMask);
+    if (!changeCpuMask(m_id, cpuMask))
+        return false;
+    m_cpuMask = cpuMask;
+    return true;
 }
 
 int Thread::currentId()
@@ -253,12 +372,68 @@ int Thread::currentId()
 
 bool Thread::setCurrentPriority(int priority)
 {
-    return changePriority(sceKernelGetThreadId(), priority);
+    const SceUID id = sceKernelGetThreadId();
+    return changePriority(id, adjustedPriority(sceKernelGetThreadCpuAffinityMask(id), priority));
+}
+
+void Thread::setCore3Lower(int steps)
+{
+    s_core3Lower.store(steps, std::memory_order_relaxed);
 }
 
 bool Thread::setCurrentCpuMask(int cpuMask)
 {
     return changeCpuMask(sceKernelGetThreadId(), cpuMask);
+}
+
+bool Mutex::state(LockState* state) const
+{
+    return mutexState(m_id, state);
+}
+
+bool LwMutex::state(LockState* state)
+{
+    LwMutexInfo info;
+    info.size = sizeof(info);
+    return sceKernelGetLwMutexInfo(lwWork(m_work), &info) >= 0 && lwMutexState(info, state);
+}
+
+bool lockState(SceUID id, LockState* state)
+{
+    if (mutexState(id, state))
+        return true;
+    LwMutexInfo info;
+    info.size = sizeof(info);
+    return sceKernelGetLwMutexInfoById(id, &info) >= 0 && lwMutexState(info, state);
+}
+
+void forEachHeldLock(void (*visit)(const LockState& state, void* context), void* context)
+{
+    LockState state;
+    for (std::atomic<Mutex*>& slot : s_trackedMutexes)
+    {
+        const Mutex* lock = slot.load(std::memory_order_acquire);
+        if (lock && lock->state(&state) && (state.owner > 0 || state.count > 0))
+            visit(state, context);
+    }
+    for (std::atomic<LwMutex*>& slot : s_trackedLwMutexes)
+    {
+        LwMutex* lock = slot.load(std::memory_order_acquire);
+        if (lock && lock->state(&state) && (state.owner > 0 || state.count > 0))
+            visit(state, context);
+    }
+}
+
+SyncCounts syncCounts()
+{
+    SyncCounts counts;
+    counts.threads = s_threads.load(std::memory_order_relaxed);
+    counts.stackBytes = s_stackBytes.load(std::memory_order_relaxed);
+    counts.semaphores = s_semaphores.load(std::memory_order_relaxed);
+    counts.mutexes = s_mutexes.load(std::memory_order_relaxed);
+    counts.lwMutexes = s_lwMutexes.load(std::memory_order_relaxed);
+    counts.condVars = s_condVars.load(std::memory_order_relaxed);
+    return counts;
 }
 
 int Thread::trampoline(SceSize argumentSize, void* argument)

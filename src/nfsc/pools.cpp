@@ -1,10 +1,15 @@
 #include "pools.h"
 #include "streaming.h"
 
+#include <lib/event.h>
 #include <lib/memmap.h>
+#include <lib/thread.h>
 #include <platform/config.h>
+#include <platform/gxm.h>
 #include <platform/log.h>
 #include <platform/perf.h>
+#include <platform/sync.h>
+#include <psp2/kernel/sysmem.h>
 #include <recomp.h>
 #include <algorithm>
 #include <cstdint>
@@ -39,6 +44,8 @@ const x86::reg32 NodeSize = 0x0C;
 const x86::reg32 NodeAllocated = 0x10;
 const int MaxNodes = 192;
 const x86::reg32 CarPoolSize = 0x00B77084;
+// Game flow manager state (GAMEFLOW_STATE_*).
+const x86::reg32 GameFlowState = 0x00A99BBC;
 
 x86::reg32 read32(x86::reg32 address)
 {
@@ -118,6 +125,29 @@ void install()
     win32::MemMap::setUseLog(&logPools);
     if (pf::perf::enabled())
         pf::perf::setReporter(&report);
+}
+
+void frame()
+{
+    static x86::reg32 s_flow = ~0u;
+    const x86::reg32 flow = read32(GameFlowState);
+    if (flow == s_flow)
+        return;
+    s_flow = flow;
+    SceKernelFreeMemorySizeInfo free;
+    free.size = sizeof(free);
+    sceKernelGetFreeMemorySize(&free);
+    const pf::SyncCounts sync = pf::syncCounts();
+    const pf::gxm::MemoryCounts gpu = pf::gxm::Device::get().memoryCounts();
+    pf::logInfo("memory at game flow %u: free main %d KB, physically contiguous %d KB, CDRAM %d KB | host threads %d "
+                "(stacks %u KB), semaphores %d, mutexes %d, lw mutexes %d, conditions %d | guest threads %d not "
+                "joined, %d states, %d waitable objects | GPU blocks %u: main %u KB, physically contiguous %u KB, "
+                "CDRAM %u KB; textures %u of %u KB, buffers %u of %u KB used", flow, free.size_user / 1024,
+                free.size_phycont / 1024, free.size_cdram / 1024, sync.threads, sync.stackBytes / 1024,
+                sync.semaphores, sync.mutexes, sync.lwMutexes, sync.condVars, win32::Thread::liveCount(),
+                win32::Thread::stateCount(), win32::Event::liveCount(), gpu.blocks, gpu.mainBytes / 1024,
+                gpu.phycontBytes / 1024, gpu.cdramBytes / 1024, gpu.textureUsed / 1024, gpu.textureHeld / 1024,
+                gpu.bufferUsed / 1024, gpu.bufferHeld / 1024);
 }
 
 }}

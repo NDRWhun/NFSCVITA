@@ -45,7 +45,7 @@ function(nfsc_add_shader out_var name profile)
       COMMAND "${PSP2CGC}" -profile ${profile} -O3 -Wperf ${defines} -o "${gxp}" "${SHADER_SOURCE}"
       COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${gxp}" "${prebuilt}"
       WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/shaders"
-      DEPENDS "${src}"
+      DEPENDS "${src}" "${CMAKE_SOURCE_DIR}/shaders/transform.h"
       COMMENT "Compiling shader ${name}.cg (${profile})"
       VERBATIM)
   else()
@@ -159,5 +159,21 @@ function(nfsc_add_shaders out_var)
   endforeach()
   nfsc_add_shader(list world1_v_branch sce_vp_psp2 SOURCE world1_v.cg DEFINES OFFSET=1 LIT_BRANCH=1)
   nfsc_add_shader(list worldnm1_v_branch sce_vp_psp2 SOURCE world1_v.cg DEFINES LIT_BRANCH=1)
+  # The GPU transform programs (-DGPU, setting gpu_transform: shaders/transform.h), <name>gpu_v, with the lit power
+  # branch variants where the program has them.
+  foreach(name world worldlow prelit sky worldnm road worldbone water ghost caster car glass glasslow carnm ucap carnm1
+               glass1 road1 ucap1)
+    nfsc_add_shader(list ${name}gpu_v sce_vp_psp2 SOURCE ${name}_v.cg DEFINES GPU=1)
+  endforeach()
+  nfsc_add_shader(list casterdepthgpu_v sce_vp_psp2 SOURCE caster_v.cg DEFINES DEPTH=1 GPU=1)
+  nfsc_add_shader(list depthgpu_v sce_vp_psp2 SOURCE depth_v.cg DEFINES WORLD=1 GPU=1)
+  nfsc_add_shader(list depthskinnedgpu_v sce_vp_psp2 SOURCE depth_v.cg DEFINES SKINNED=1 GPU=1)
+  nfsc_add_shader(list world1gpu_v sce_vp_psp2 SOURCE world1_v.cg DEFINES OFFSET=1 GPU=1)
+  nfsc_add_shader(list worldnm1gpu_v sce_vp_psp2 SOURCE world1_v.cg DEFINES GPU=1)
+  foreach(name car glass glasslow carnm world worldlow prelit worldnm road carnm1 glass1 road1)
+    nfsc_add_shader(list ${name}gpu_v_branch sce_vp_psp2 SOURCE ${name}_v.cg DEFINES GPU=1 LIT_BRANCH=1)
+  endforeach()
+  nfsc_add_shader(list world1gpu_v_branch sce_vp_psp2 SOURCE world1_v.cg DEFINES OFFSET=1 GPU=1 LIT_BRANCH=1)
+  nfsc_add_shader(list worldnm1gpu_v_branch sce_vp_psp2 SOURCE world1_v.cg DEFINES GPU=1 LIT_BRANCH=1)
   set(${out_var} "${list}" PARENT_SCOPE)
 endfunction()

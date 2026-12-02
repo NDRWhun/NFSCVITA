@@ -24,6 +24,7 @@ set(NFSC_PLATFORM_SOURCES
   src/platform/filesystem.cpp
   src/platform/jobs.cpp
   src/platform/ime.cpp
+  src/platform/layers.cpp
   src/platform/log.cpp
   src/platform/memfuncs.cpp
   src/platform/perf.cpp
@@ -93,6 +94,7 @@ set(NFSC_GAME_PORT_SOURCES
   src/nfsc/banklib.cpp
   src/nfsc/bench.cpp
   src/nfsc/collision.cpp
+  src/nfsc/d3dxdirect.cpp
   src/nfsc/defer.cpp
   src/nfsc/display.cpp
   src/nfsc/displayports.cpp
@@ -103,22 +105,27 @@ set(NFSC_GAME_PORT_SOURCES
   src/nfsc/flush.cpp
   src/nfsc/framephases.cpp
   src/nfsc/hot.cpp
+  src/nfsc/hudports.cpp
+  src/nfsc/hudwalk.cpp
   src/nfsc/input.cpp
   src/nfsc/mixer.cpp
   src/nfsc/mixrate.cpp
   src/nfsc/mixsplit.cpp
   src/nfsc/native.cpp
+  src/nfsc/fecar.cpp
   src/nfsc/netcrit.cpp
   src/nfsc/overlap.cpp
   src/nfsc/physics.cpp
   src/nfsc/pools.cpp
   src/nfsc/prompts.cpp
   src/nfsc/scenery.cpp
+  src/nfsc/sections.cpp
   src/nfsc/shadow.cpp
   src/nfsc/sim.cpp
   src/nfsc/solids.cpp
   src/nfsc/streaming.cpp
   src/nfsc/vehicle.cpp
+  src/nfsc/vehrender.cpp
   src/nfsc/vp6.cpp
   src/nfsc/vp6_native.cpp
   src/nfsc/worldtex.cpp

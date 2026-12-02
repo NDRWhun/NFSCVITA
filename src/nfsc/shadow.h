@@ -37,6 +37,9 @@ public:
     // The switch is on and no call of this group is being compared.
     bool active();
 
+    // A call of this group is being compared (its translated or native run is in progress).
+    bool running() const { return running_; }
+
     // With repeatable returning false the translated run's result stands and the call counts as not compared.
     // scratch: guest memory the translated body may write and the port reads, dead after the call (an argument
     // slot): restored before the port runs, not compared.

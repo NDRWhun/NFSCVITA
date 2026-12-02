@@ -1,5 +1,7 @@
 #include <platform/pgo.h>
+#include <platform/config.h>
 #include <platform/log.h>
+#include <platform/watchdog.h>
 #include <platform/sync.h>
 #include <platform/time.h>
 #include <cstdio>
@@ -19,7 +21,8 @@ namespace pf { namespace pgo
 namespace
 {
 
-const uint32_t IntervalMs = 30 * 1000;
+// pgo_interval: seconds between writes, 0 for none until the exit.
+uint32_t s_intervalMs = 30 * 1000;
 
 std::string s_path;
 LwMutex s_lock("pgo");
@@ -29,7 +32,7 @@ int writerEntry(void*)
 {
     for (;;)
     {
-        sleepMs(IntervalMs);
+        sleepMs(s_intervalMs);
         write();
     }
     return 0;
@@ -40,6 +43,13 @@ int writerEntry(void*)
 void start(const char* path)
 {
     s_path = path;
+    const int seconds = Config::getInt("pgo_interval", 30);
+    if (seconds <= 0)
+    {
+        logInfo("pgo: profile written at the exit only (pgo_interval=0)");
+        return;
+    }
+    s_intervalMs = uint32_t(seconds) * 1000;
     s_thread = new Thread("pgo_writer", &writerEntry, nullptr, Thread::PriorityLow, 64 * 1024);
     s_thread->start();
 }
@@ -50,6 +60,7 @@ void write()
     LwLockGuard guard(s_lock);
     if (s_path.empty())
         return;
+    const watchdog::FileCall call("pgo write");
     const std::string part = s_path + ".part";
     FILE* file = fopen(part.c_str(), "wb");
     if (!file)

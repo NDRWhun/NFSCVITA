@@ -413,7 +413,7 @@ AudioThread* s_thread = nullptr;
 // cores 0-2 below the game and display threads, in their idle time and while the game thread waits for it.
 AudioThread* createThread(win32::WinApplication* app, const x86::CPU& cpu)
 {
-    const bool core3 = pf::cores::hasCore3();
+    const bool core3 = pf::cores::core3For(pf::cores::UseAudioUpdate);
     const int mask = core3 ? pf::Thread::Cpu3 : pf::Thread::CpuAll;
     const int worker = mixsplit::workerPriority();
     const int priority = !core3 ? win32::scheduler::hostPriorityOf(0) + 1

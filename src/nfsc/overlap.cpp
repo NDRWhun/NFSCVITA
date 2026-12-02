@@ -8,13 +8,16 @@
 #include "guestcall.h"
 #include "guestlock.h"
 #include "overlap.h"
+#include "streaming.h"
 
 #include <lib/memmap.h>
 #include <native.h>
+#include <platform/config.h>
 #include <platform/log.h>
 #include <platform/perf.h>
 #include <recomp.h>
 
+#include <algorithm>
 #include <cstring>
 #include <vector>
 
@@ -37,7 +40,6 @@ void sub_7da310_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_7e3b40_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_7e3be0_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_7bf630_guest(win32::WinApplication* app, x86::CPU& cpu);
-void sub_7a7060_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_7a2a20_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_7e3580_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_7e4700_guest(win32::WinApplication* app, x86::CPU& cpu);
@@ -51,10 +53,16 @@ void sub_45d830_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_699d20_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_6a8ad0_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_7a2ed0_guest(win32::WinApplication* app, x86::CPU& cpu);
+void sub_759510_guest(win32::WinApplication* app, x86::CPU& cpu);
+void sub_750e30_guest(win32::WinApplication* app, x86::CPU& cpu);
+void sub_75aa10_guest(win32::WinApplication* app, x86::CPU& cpu);
+void sub_6b5f00(win32::WinApplication* app, x86::CPU& cpu);
+void sub_5f9e40_guest(win32::WinApplication* app, x86::CPU& cpu);
 
 namespace native
 {
 void sub_561590(win32::WinApplication* app, x86::CPU& cpu);
+void sub_6b68d0(win32::WinApplication* app, x86::CPU& cpu);
 }
 
 namespace overlap
@@ -71,13 +79,142 @@ const x86::reg32 LoadCallbacks = 0x00a995dc;
 const x86::reg32 NewLoadCallbacks = 0x00a995e4;
 // MainLoop's return address from FEManager::Update.
 const x86::reg32 MainLoopFrontEndUpdate = 0x006b7b4a;
-// The queued file list: count, first entry (its status at +0x40: 2 done, 3 failed), joylog playback flag.
+// MainLoop's return address from ServiceResourceLoading.
+const x86::reg32 MainLoopServiceLoading = 0x006b7b6f;
+// ServiceResourceLoading's return address from CheckQueuedFileCallbacks (the callbacks' own waits, such as
+// BlockWhileQueuedFileBusy, call it from elsewhere and are never deferred).
+const x86::reg32 ServiceCheckCallbacks = 0x006b6960;
+// The queued file list: count, first entry (its status at +0x40: 2 done, 3 failed). CheckQueuedFileCallbacks takes
+// the status from the joylog instead when joylog use is on (byte, 1 in the exe) and a replay runs.
 const x86::reg32 QueuedFileCount = 0x00a99698;
 const x86::reg32 QueuedFileFirst = 0x00a99a94;
 const x86::reg32 QueuedFileStatus = 0x40;
-const x86::reg32 JoylogPlayback = 0x00a62ecc;
+const x86::reg32 JoylogEnabled = 0x00a62ecc;
+const x86::reg32 JoylogReplaying = 0x00a99660;
 
 pf::LwMutex s_eventLock("event_alloc", true);
+// effect_lock: held by the display thread while it renders the particles and by the game thread while it creates or
+// destroys an effect beside a running display call.
+bool s_effectLock = false;
+pf::LwMutex s_effects("effects", true);
+// Set while a thread other than the display thread holds the effects lock.
+bool s_gameInEffect = false;
+// file_callback_defer: a finished queued file's callback seen by MainLoop's ServiceResourceLoading while a display call
+// runs waits for the frame's barrier (before FEManager::Update) instead of an early barrier.
+bool s_fileCallbackDefer = false;
+bool s_fileCallbackPending = false;
+// bFile: reads outstanding (counted from submission until the completion service runs their callback) and the
+// completion service's list of finished reads (sentinel at its own address).
+const x86::reg32 BFileOutstanding = 0x00a996bc;
+const x86::reg32 BFileCompleted = 0x00a99a54;
+bool s_mainLoopService = false;
+// The return address of the ServiceResourceLoading call running (0: none): the site of its callbacks' barrier.
+x86::reg32 s_serviceCaller = 0;
+bool s_fileCallbacksWaiting = false;
+// resource_service_defer: MainLoop's ServiceResourceLoading call beside a running display call that would wait for it
+// (delayed resource callbacks to run, or a resource file whose read has finished to load) runs at the frame's barrier
+// instead, whole.
+bool s_serviceDefer = false;
+bool s_serviceWaiting = false;
+// ServiceResourceLoading: resource files loading (count), their list (sentinel at its own address, next at +0); a
+// resource file's loaded flag +0x30 and read in progress +0x2c.
+const x86::reg32 ResourcePending = 0x00a995d8;
+const x86::reg32 ResourceFiles = 0x00a99c58;
+const x86::reg32 ResourceLoaded = 0x30;
+const x86::reg32 ResourceReading = 0x2c;
+const x86::reg32 MaxResourceFiles = 4096;
+// load_budget_ms: once the serial part's loading work of a frame (from its barrier) has taken this long, the deferred
+// resource service and the deferred queued file callbacks wait for the next frame's barrier; a piece held once runs at
+// the next one.
+uint32_t s_loadBudgetUs = 0;
+uint32_t s_loadSpentUs = 0;
+bool s_serviceHeld = false;
+bool s_callbacksHeld = false;
+// AcidEffect: deletion subscriber's context and callback.
+const x86::reg32 EffectSubscriber = 0x60;
+const x86::reg32 EffectSubscriberCallback = 0x70;
+
+// The scenery override setter 0x79f250 and 0x79f230 call the scenery helper 0x79f150 (thiscall: the override, the
+// section's scenery pack) and return at once: their return addresses from it.
+const x86::reg32 SceneryOverrideSet = 0x0079f27b;
+const x86::reg32 SceneryOverrideApply = 0x0079f24b;
+// Scenery override: section number (int16) +0, instance index (int16) +2, flags (uint16) +4. Scenery pack: instance
+// records (0x60 bytes) at +0x20; a record's flags word at +0x0c, whose low half the helper sets from the override.
+// The instance's hidden bit, which ScenerySectionHeader::DrawAScenery tests against the cull info's flags.
+const x86::reg32 SceneryInstances = 0x20;
+const x86::reg32 SceneryInstanceSize = 0x60;
+const x86::reg32 SceneryInstanceFlags = 0x0c;
+const x86::reg32 SceneryHidden = 0x8;
+// The loaded scenery packs by section number: an entry's pack at +4.
+const x86::reg32 SceneryPacks = 0x00b69d3c;
+// scenery_flags_nowait: 1 the helper's change of only the hidden bit is written beside a running display call; 2 it is
+// written at the barrier.
+int s_sceneryFlags = 0;
+// Overrides whose helper call waits for the barrier (scenery_flags_nowait=2), in order.
+std::vector<x86::reg32> s_sceneryWaiting;
+// stream_unload_nowait: eStreamPackLoader::UnloadStreamingEntry runs beside a running display call; it waits for the
+// end of rendering (0x732840) itself before an entry is unloaded.
+bool s_unloadNowait = false;
+
+// The helper's change to the instance's flags word: true when it changes nothing but the hidden bit (the record's
+// matrix is then left alone too: that needs a change of bit 0x800).
+bool sceneryHiddenOnly(x86::reg32 override, x86::reg32 pack)
+{
+    const x86::reg32 index = x86::reg32(x86::sreg32(x86::sreg16(rc::ld16(override + 2))));
+    const x86::reg32 instance = rc::ld32(pack + SceneryInstances) + index * SceneryInstanceSize;
+    const x86::reg32 flags = rc::ld32(instance + SceneryInstanceFlags);
+    const x86::reg32 next = (flags & 0xffff0000u) + rc::ld16(override + 4);
+    return ((flags ^ next) & ~SceneryHidden) == 0;
+}
+
+// Whether ServiceResourceLoading would wait for a running display call now: it has delayed resource callbacks to run
+// (it waits for them), or the first resource file still to load has finished its read, so
+// ResourceFile::LoadResourceIfFileTransferFinished loads its chunks (LoadTempPermChunks, which waits in LoadChunks).
+bool serviceWouldWait()
+{
+    if (rc::ld32(LoadCallbacks) || rc::ld32(NewLoadCallbacks))
+        return true;
+    if (!rc::ld32(ResourcePending))
+        return false;
+    x86::reg32 file = rc::ld32(ResourceFiles);
+    for (x86::reg32 n = 0; file != ResourceFiles && file && n < MaxResourceFiles; ++n, file = rc::ld32(file))
+    {
+        if (!rc::ld32(file + ResourceLoaded))
+            return !rc::ld32(file + ResourceReading);
+    }
+    return false;
+}
+
+// load_budget_ms: true when a piece of the serial part's loading waits for the next frame (the frame's loading work
+// has reached the budget and the piece was not held at the last barrier).
+bool holdPiece(bool& heldLast)
+{
+    if (s_loadBudgetUs && s_loadSpentUs >= s_loadBudgetUs && !heldLast)
+    {
+        heldLast = true;
+        return true;
+    }
+    heldLast = false;
+    return false;
+}
+
+// scenery_flags_nowait=2: the helper calls left for the barrier, with each override's flags as they are then and its
+// section's scenery pack if the section is still loaded (as 0x79f250 finds it).
+void drainScenery(win32::WinApplication* app, x86::CPU& cpu)
+{
+    if (s_sceneryWaiting.empty())
+        return;
+    std::vector<x86::reg32> waiting;
+    waiting.swap(s_sceneryWaiting);
+    for (x86::reg32 override : waiting)
+    {
+        const x86::reg32 section = x86::reg32(x86::sreg32(x86::sreg16(rc::ld16(override))));
+        const x86::reg32 entry = rc::ld32(SceneryPacks + 4 * section);
+        const x86::reg32 pack = entry ? rc::ld32(entry + 4) : 0;
+        if (pack && !cpu.terminate)
+            callGuest(app, cpu, &sub_79f150_guest, override, { pack });
+    }
+}
 
 struct PostedEvent
 {
@@ -114,9 +251,8 @@ x86::reg32 postedEvent(x86::reg32 size, x86::reg32 queue, x86::reg32 caller)
     return address;
 }
 
-}
-
-void drain(win32::WinApplication* app, x86::CPU& cpu)
+// The display thread's events of the call, to their queues in order.
+void drainEvents(win32::WinApplication* app, x86::CPU& cpu)
 {
     for (const PostedEvent& event : s_posted)
     {
@@ -127,22 +263,154 @@ void drain(win32::WinApplication* app, x86::CPU& cpu)
     s_posted.clear();
     s_chunk = 0;
     s_chunkUsed = 0;
+}
+
+}
+
+void drain(win32::WinApplication* app, x86::CPU& cpu)
+{
+    const bool timed = pf::perf::enabled();
+    uint32_t mark = timed ? pf::perf::now() : 0;
+    // perf_log: the time since the last mark to a serial part.
+    const auto lap = [&](phases::SerialPart part)
+    {
+        if (!timed)
+            return;
+        const uint32_t now = pf::perf::now();
+        phases::serial(part, now - mark);
+        mark = now;
+    };
+    s_loadSpentUs = 0;
+    drainEvents(app, cpu);
+    drainScenery(app, cpu);
+    lap(phases::SerialEvents);
     if (s_releasesWaiting && !cpu.terminate)
         callGuest(app, cpu, &sub_725b40_guest, cpu.ecx, {});
     if (s_frameReleasesWaiting && !cpu.terminate)
         callGuest(app, cpu, &sub_726090_guest, cpu.ecx, {});
     s_releasesWaiting = false;
     s_frameReleasesWaiting = false;
+    lap(phases::SerialReleases);
     drainFrees(app, cpu);
+    lap(phases::SerialFrees);
 }
 
-void beforeQueuedFileCallbacks(win32::WinApplication* app, x86::CPU& cpu)
+bool beforeQueuedFileCallbacks(win32::WinApplication* app, x86::CPU& cpu)
 {
     if (!display::concurrent() || !rc::ld32(QueuedFileCount))
-        return;
+        return false;
     const x86::reg32 status = rc::ld32(rc::ld32(QueuedFileFirst) + QueuedFileStatus);
-    if (status == 2 || status == 3 || rc::ld8(JoylogPlayback))
+    const bool joylog = rc::ld8(JoylogEnabled) && rc::ld32(JoylogReplaying);
+    const bool deferrable = s_fileCallbackDefer && s_mainLoopService && rc::ld32(cpu.esp) == ServiceCheckCallbacks &&
+                            !joylog && !display::onDisplayThread(cpu);
+    // file_callback_pending: CheckQueuedFileCallbacks first runs bFile's completion service when reads are
+    // outstanding (0xa996bc), whose callbacks can finish the first queued file just before its status is read; with
+    // completions waiting in the service's list the call is deferred too.
+    const bool completions = s_fileCallbackPending && deferrable && rc::ld32(BFileOutstanding) &&
+                             rc::ld32(BFileCompleted) != BFileCompleted;
+    if (status != 2 && status != 3 && !joylog && !completions)
+        return false;
+    if (deferrable)
+    {
+        s_fileCallbacksWaiting = true;
+        return true;
+    }
+    display::barrier(app, cpu, true, rc::ld32(cpu.esp) == ServiceCheckCallbacks ? s_serviceCaller : 0);
+    return false;
+}
+
+void deferredFileCallbacks(win32::WinApplication* app, x86::CPU& cpu)
+{
+    bool serviced = false;
+    if (s_serviceWaiting && !cpu.terminate)
+    {
+        if (holdPiece(s_serviceHeld))
+        {
+            phases::loadHeld(phases::LoadService);
+        }
+        else
+        {
+            // The whole service, as MainLoop calls it (no display call runs now, so nothing in it waits).
+            s_serviceWaiting = false;
+            const uint32_t start = pf::perf::now();
+            callGuest(app, cpu, &native::sub_6b68d0, cpu.ecx, {});
+            const uint32_t spent = pf::perf::now() - start;
+            loadingWork(spent);
+            phases::loadPiece(phases::LoadService, spent);
+            serviced = true;
+        }
+    }
+    if (!s_fileCallbacksWaiting || cpu.terminate)
+        return;
+    if (serviced)
+    {
+        // The service's own CheckQueuedFileCallbacks and StartQueuedFileReading have run the skipped call's work.
+        s_fileCallbacksWaiting = false;
+        s_callbacksHeld = false;
+        return;
+    }
+    if (holdPiece(s_callbacksHeld))
+    {
+        phases::loadHeld(phases::LoadCallbacks);
+        return;
+    }
+    s_fileCallbacksWaiting = false;
+    // ServiceQueuedFiles: CheckQueuedFileCallbacks, then StartQueuedFileReading for the next queued file.
+    const uint32_t start = pf::perf::now();
+    callGuest(app, cpu, &sub_6b5f00, cpu.ecx, {});
+    const uint32_t spent = pf::perf::now() - start;
+    loadingWork(spent);
+    phases::loadPiece(phases::LoadCallbacks, spent);
+}
+
+void loadingWork(uint32_t microseconds)
+{
+    s_loadSpentUs += microseconds;
+}
+
+void configure()
+{
+    s_effectLock = pf::Config::getBool("effect_lock", true);
+    s_fileCallbackDefer = pf::Config::getBool("file_callback_defer", true);
+    s_fileCallbackPending = s_fileCallbackDefer && pf::Config::getBool("file_callback_pending", true);
+    s_serviceDefer = pf::Config::getBool("resource_service_defer", true);
+    s_loadBudgetUs = uint32_t(std::max(0, std::min(50, pf::Config::getInt("load_budget_ms", 0)))) * 1000u;
+    s_sceneryFlags = std::max(0, std::min(2, pf::Config::getInt("scenery_flags_nowait", 2)));
+    s_unloadNowait = pf::Config::getBool("stream_unload_nowait", true);
+}
+
+namespace
+{
+
+// An effect's constructor or destructor (its emitters and their particle clouds, which EmitterSystem::Render draws):
+// after a running audio update; then after a running display call, or with effect_lock under the effects lock while
+// a display call runs (on either thread).
+void effectChange(win32::MethodPtr self, win32::MethodPtr body, win32::WinApplication* app, x86::CPU& cpu)
+{
+    if (audioupdate::handOver(app, cpu, self))
+        return;
+    audioupdate::barrier(app, cpu);
+    if (!s_effectLock || !display::concurrent())
+    {
         display::barrier(app, cpu);
+        body(app, cpu);
+        return;
+    }
+    const bool game = !display::onDisplayThread(cpu);
+    lockReleasingContext(s_effects, app, cpu);
+    if (game)
+        s_gameInEffect = true;
+    body(app, cpu);
+    if (game)
+        s_gameInEffect = false;
+    s_effects.unlock();
+}
+
+}
+
+bool insideEffectChange(const x86::CPU& cpu)
+{
+    return s_gameInEffect && !display::onDisplayThread(cpu);
 }
 
 }
@@ -192,25 +460,20 @@ NFSC_AFTER_BARRIER(7e3b40)
 NFSC_AFTER_BARRIER(7e3be0)
 NFSC_AFTER_BARRIER(7bf630)
 // Streaming decisions read the pools' free memory, which frees deferred to the barrier would understate (sections and
-// cars thrown out to make room that is already there): TrackStreamer::HandleMemoryAllocation, CarLoader::
-// MakeSpaceInCarMemoryPool and MakeSpaceInPool (TrackStreamer::MakeSpaceInPool is in streaming.cpp).
+// cars thrown out to make room that is already there): CarLoader::MakeSpaceInCarMemoryPool and MakeSpaceInPool
+// (TrackStreamer::HandleMemoryAllocation and MakeSpaceInPool are in streaming.cpp).
 // TrackStreamer::UnactivateSection unloads the chunks of a section the display call may be drawing (ActivateSection,
 // which loads them, is in streaming.cpp).
-NFSC_AFTER_BARRIER(7a7060)
 NFSC_AFTER_BARRIER(7e3580)
 NFSC_AFTER_BARRIER(7e4700)
 NFSC_AFTER_BARRIER(7a2a20)
 // LoadChunks: every chunk load (scenery, solids, texture packs, lights...), also from ResourceFile's own service
 // without queued callbacks. UnloadChunks waits for rendering itself (0x732840).
 NFSC_AFTER_BARRIER(6ad8f0)
-// From the census: AcidEffect's constructor (joins the emitter system's effect list the display draws), eModel::UnInit
-// (also from AI and car code outside chunk unloads) and the scenery hierarchy helper 0x79f150.
-NFSC_AFTER_BARRIER(759510)
+// From the census: eModel::UnInit (also from AI and car code outside chunk unloads); the scenery hierarchy helper
+// 0x79f150 and eStreamPackLoader::UnloadStreamingEntry are below.
 NFSC_AFTER_BARRIER(55bf70)
-NFSC_AFTER_BARRIER(79f150)
-// From the race census: AcidEffect's destructor, eStreamPackLoader::UnloadStreamingEntry, CAnimScene::UnBindToGame.
-NFSC_AFTER_BARRIER(750e30)
-NFSC_AFTER_BARRIER(55bb60)
+// From the race census: CAnimScene::UnBindToGame.
 NFSC_AFTER_BARRIER(45d830)
 // Scenery groups and the world's topology changed by race and career events (barriers, NIS world animations):
 // EnableBarrierSceneryGroup, RedoTopologyAndSceneryGroups and the per-section group refresh 0x7a2ed0.
@@ -223,33 +486,173 @@ NFSC_AFTER_BARRIER(7d9320)
 
 #undef NFSC_AFTER_BARRIER
 
+// The scenery hierarchy helper (thiscall: scenery override, scenery pack; ret 4): sets the low half of the override's
+// instance's flags word from the override and, when bit 0x800 changes on an instance with bit 0x800000, turns its
+// matrix; after the barriers. With scenery_flags_nowait, a call of the override setter (0x79f250, 0x79f230) beside a
+// running display call that changes only the instance's hidden bit runs at once (1) or at the barrier (2).
+void sub_79f150(win32::WinApplication* app, x86::CPU& cpu)
+{
+    if (audioupdate::handOver(app, cpu, &sub_79f150))
+        return;
+    audioupdate::barrier(app, cpu);
+    const x86::reg32 caller = rc::ld32(cpu.esp);
+    const x86::reg32 override = cpu.ecx;
+    const x86::reg32 pack = rc::ld32(cpu.esp + 4);
+    if (overlap::s_sceneryFlags && display::concurrent() && !display::onDisplayThread(cpu) &&
+        (caller == overlap::SceneryOverrideSet || caller == overlap::SceneryOverrideApply) &&
+        overlap::sceneryHiddenOnly(override, pack))
+    {
+        if (overlap::s_sceneryFlags == 1)
+        {
+            sub_79f150_guest(app, cpu);
+            return;
+        }
+        // The registers the helper leaves on this path; the flags word is written at the barrier.
+        const x86::reg32 index = x86::reg32(x86::sreg32(x86::sreg16(rc::ld16(override + 2))));
+        const x86::reg32 instance =
+            rc::ld32(pack + overlap::SceneryInstances) + index * overlap::SceneryInstanceSize;
+        const x86::reg32 flags = rc::ld32(instance + overlap::SceneryInstanceFlags);
+        overlap::s_sceneryWaiting.push_back(override);
+        cpu.eax = flags & 0xffff0000u;
+        cpu.edx = cpu.eax + rc::ld16(override + 4);
+        cpu.ecx = (flags & 0x800000u) ? (x86::reg32(rc::ld16(override + 4)) ^ flags) : override;
+        cpu.esp += 8;
+        return;
+    }
+    display::barrier(app, cpu);
+    sub_79f150_guest(app, cpu);
+}
+
+// eStreamPackLoader::UnloadStreamingEntry (thiscall: name hashes, count; ret 8): for each hash, moves its stream pack to
+// the front of the loader's pack list, takes one from the entry's use count and, at none, waits for the end of
+// rendering (0x732840, the barriers) and unloads the entry. After the barriers; with stream_unload_nowait beside a
+// running display call, so only an entry's unload waits.
+void sub_55bb60(win32::WinApplication* app, x86::CPU& cpu)
+{
+    if (audioupdate::handOver(app, cpu, &sub_55bb60))
+        return;
+    audioupdate::barrier(app, cpu);
+    if (!overlap::s_unloadNowait)
+        display::barrier(app, cpu);
+    sub_55bb60_guest(app, cpu);
+}
+
+// AcidEffect's constructor (emitters and their particle clouds) and destructor (kills its emitters' particles, leaves
+// the emitter system's effect list); a destructor with a deletion subscriber runs it after the barrier.
+void sub_759510(win32::WinApplication* app, x86::CPU& cpu)
+{
+    overlap::effectChange(&sub_759510, &sub_759510_guest, app, cpu);
+}
+
+void sub_750e30(win32::WinApplication* app, x86::CPU& cpu)
+{
+    if (rc::ld32(cpu.ecx + overlap::EffectSubscriber) && rc::ld32(cpu.ecx + overlap::EffectSubscriberCallback))
+    {
+        if (audioupdate::handOver(app, cpu, &sub_750e30))
+            return;
+        audioupdate::barrier(app, cpu);
+        display::barrier(app, cpu);
+        sub_750e30_guest(app, cpu);
+        return;
+    }
+    overlap::effectChange(&sub_750e30, &sub_750e30_guest, app, cpu);
+}
+
+// EmitterSystem::Render (particle clouds, linked and geometry particles, DrawXenonEmitters): under the effects lock
+// with effect_lock while the call runs beside the game thread.
+void sub_75aa10(win32::WinApplication* app, x86::CPU& cpu)
+{
+    if (!overlap::s_effectLock || !display::concurrent() || !display::onDisplayThread(cpu))
+    {
+        sub_75aa10_guest(app, cpu);
+        return;
+    }
+    lockReleasingContext(overlap::s_effects, app, cpu);
+    sub_75aa10_guest(app, cpu);
+    overlap::s_effects.unlock();
+}
+
 // ServiceResourceLoading: after the barriers when it has load completion callbacks to run (counts at 0xa995dc and
-// 0xa995e4); starting file reads needs no wait. On the audio thread it runs on the game thread.
+// 0xa995e4); starting file reads needs no wait. On the audio thread it runs on the game thread. With
+// resource_service_defer, MainLoop's call beside a running display call that would wait (or while an earlier one waits)
+// runs at the frame's barrier instead (MainLoop does not read its result).
 void sub_6b68d0(win32::WinApplication* app, x86::CPU& cpu)
 {
     if (audioupdate::handOver(app, cpu, &sub_6b68d0))
         return;
+    const bool mainLoopCall = rc::ld32(cpu.esp) == overlap::MainLoopServiceLoading;
+    if (mainLoopCall && overlap::s_serviceDefer)
+    {
+        if (display::concurrent() && !display::onDisplayThread(cpu) &&
+            (overlap::s_serviceWaiting || overlap::serviceWouldWait()))
+        {
+            overlap::s_serviceWaiting = true;
+            cpu.esp += 4;
+            return;
+        }
+        // This call does the work of one left waiting.
+        overlap::s_serviceWaiting = false;
+        overlap::s_serviceHeld = false;
+    }
+    // load_budget_ms: queued file callbacks held over are this call's to run (or to leave for the barrier again).
+    if (mainLoopCall && overlap::s_loadBudgetUs)
+        overlap::s_fileCallbacksWaiting = false;
     if (rc::ld32(overlap::LoadCallbacks) || rc::ld32(overlap::NewLoadCallbacks))
     {
         audioupdate::barrier(app, cpu);
         display::barrier(app, cpu);
     }
+    const bool outer = overlap::s_mainLoopService;
+    const x86::reg32 outerCaller = overlap::s_serviceCaller;
+    overlap::s_serviceCaller = rc::ld32(cpu.esp);
+    overlap::s_mainLoopService = overlap::s_serviceCaller == overlap::MainLoopServiceLoading;
     const uint32_t start = pf::perf::now();
     sub_6b68d0_guest(app, cpu);
     phases::loading(pf::perf::now() - start);
+    overlap::s_mainLoopService = outer;
+    overlap::s_serviceCaller = outerCaller;
 }
 
-// FEManager::Update; MainLoop's call (display_overlap=4) starts the frame's display call after it.
+// FEManager::Update; MainLoop's call (display_overlap=4) starts the frame's display call after it, or with
+// display_frontend=1 before it: the display thread's front end layer then waits until this update has run.
 void sub_5bb510(win32::WinApplication* app, x86::CPU& cpu)
 {
     const bool mainLoop = rc::ld32(cpu.esp) == overlap::MainLoopFrontEndUpdate;
+    if (mainLoop)
+        phases::frontEndEntry();
     // The front end and HUD objects (FEMinList nodes, visibility) change here while FEngine::Render walks them.
     display::barrier(app, cpu);
+    if (mainLoop)
+    {
+        const uint32_t callbacksStart = pf::perf::enabled() ? pf::perf::now() : 0;
+        overlap::deferredFileCallbacks(app, cpu);
+        streaming::deferredNonGameState(app, cpu);
+        if (pf::perf::enabled())
+            phases::serial(phases::SerialFileCallbacks, pf::perf::now() - callbacksStart);
+    }
+    const bool overlapped = mainLoop && display::frontEndStart(app, cpu);
+    if (mainLoop && !overlapped)
+        display::watchBarriers(phases::RegionFrontEnd);
     const uint32_t start = pf::perf::now();
     sub_5bb510_guest(app, cpu);
     phases::frontEnd(pf::perf::now() - start);
-    if (mainLoop)
-        display::startEarly(app, cpu, 4);
+    if (!mainLoop)
+        return;
+    if (overlapped)
+    {
+        display::frontEndDone();
+        return;
+    }
+    phases::serial(phases::SerialFrontEnd, pf::perf::now() - start);
+    display::startEarly(app, cpu, 4);
+}
+
+// FEngine::Render: on the display thread of a call that started before MainLoop's FEManager::Update
+// (display_frontend), after that update.
+void sub_5f9e40(win32::WinApplication* app, x86::CPU& cpu)
+{
+    display::waitFrontEnd(cpu);
+    sub_5f9e40_guest(app, cpu);
 }
 
 // The engine's passes that release up to three Direct3D objects queued for release (lists at 0xb1dbf8 and 0xb1eab0):

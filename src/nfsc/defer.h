@@ -10,6 +10,9 @@ namespace nfsc { namespace defer {
 // Reads the setting; before guest code runs.
 void configure();
 
+// serial_detail=1 with perf_log while the queued updates run: their vehicle and camera parts are timed.
+bool detailTiming();
+
 }}
 
 #endif

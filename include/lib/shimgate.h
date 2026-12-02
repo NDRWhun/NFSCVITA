@@ -23,6 +23,9 @@ typedef void (*LeaveFn)(WinApplication* app, const x86::CPU& cpu, int token);
 extern std::atomic<int> g_open;
 extern EnterFn g_enter;
 extern LeaveFn g_leave;
+// shim_display_inline: the guest thread block of a thread for which a shim whose slot holds a class above 0 passes
+// without calling enter (the installer returns no token for it then); 0: none.
+extern std::atomic<x86::reg32> g_skipBlock;
 
 // Before guest code runs.
 void install(EnterFn enter, LeaveFn leave);
@@ -38,7 +41,12 @@ public:
         ,   m_token(0)
     {
         if (__builtin_expect(shimgate::g_open.load(std::memory_order_relaxed) != 0, 0))
+        {
+            if (cpu.efs == shimgate::g_skipBlock.load(std::memory_order_relaxed)
+                && slot.load(std::memory_order_relaxed) > 0)
+                return;
             m_token = shimgate::g_enter(app, cpu, shim, slot);
+        }
     }
     ~ShimGate()
     {

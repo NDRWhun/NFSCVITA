@@ -15,6 +15,7 @@
 #include <platform/config.h>
 #include <recomp.h>
 
+#include <atomic>
 #include <cstring>
 #include <vector>
 
@@ -178,17 +179,72 @@ void deferFree(FreeKind kind, x86::reg32 a, x86::reg32 b)
     s_deferred.push_back(DeferredFree{ kind, a, b });
 }
 
+// bMalloc's pools: the native pools (pointers at 0xa84c20, index 0-15; block range at +0x1c, size +0x20) and the
+// pools other code provides (16-byte entries at 0xa84b24; the entry's block range at +0x08, size +0x0c).
+const x86::reg32 NativePools = 0x00a84c20;
+const x86::reg32 OtherPools = 0x00a84b24;
+const x86::reg32 PoolCount = 16;
+
+bool inRange(x86::reg32 block, x86::reg32 start, x86::reg32 size)
+{
+    return x86::sreg32(block) >= x86::sreg32(start) && x86::sreg32(block) < x86::sreg32(start + size);
+}
+
+// The pool bFree (0x476d70) returns a block to: the first provided pool whose range holds it and no native pool
+// (1-15) holds it, else the native pool number in the block's header (byte at block - 0x0c).
+x86::reg32 poolOf(x86::reg32 block)
+{
+    for (x86::reg32 i = 0; i < PoolCount; ++i)
+    {
+        const x86::reg32 entry = rc::ld32(OtherPools + 16 * i);
+        if (!entry || !inRange(block, rc::ld32(entry + 8), rc::ld32(entry + 0xc)))
+            continue;
+        bool native = false;
+        for (x86::reg32 j = 1; j < PoolCount && !native; ++j)
+        {
+            const x86::reg32 pool = rc::ld32(NativePools + 4 * j);
+            native = pool && inRange(block, rc::ld32(pool + 0x1c), rc::ld32(pool + 0x20));
+        }
+        if (!native)
+            return i;
+    }
+    return rc::ld8(block - 0x0c);
+}
+
+// stream_memory_nowait: the pool whose heap frees the game thread makes at once (no deferral) while
+// TrackStreamer::HandleMemoryAllocation runs beside a display call; -1: none.
+std::atomic<int> s_immediatePool{ -1 };
+
 }
 
 namespace overlap
 {
 
-bool deferHeapFree(x86::reg32 block)
+bool deferHeapFree(x86::reg32 block, const x86::CPU& cpu)
 {
     if (!block || !deferring())
         return false;
+    const int immediate = s_immediatePool.load(std::memory_order_relaxed);
+    if (immediate >= 0 && !display::onDisplayThread(cpu) && poolOf(block) == x86::reg32(immediate))
+        return false;
     deferFree(FreeHeap, 0, block);
     return true;
+}
+
+bool heapFreesPending(x86::reg32 pool)
+{
+    pf::LwLockGuard guard(s_deferredLock);
+    for (const DeferredFree& free : s_deferred)
+    {
+        if (free.kind == FreeHeap && poolOf(free.b) == pool)
+            return true;
+    }
+    return false;
+}
+
+void immediateFrees(int pool)
+{
+    s_immediatePool.store(pool, std::memory_order_relaxed);
 }
 
 void drainFrees(win32::WinApplication* app, x86::CPU& cpu)

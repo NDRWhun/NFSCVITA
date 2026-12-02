@@ -29,6 +29,22 @@ uint32_t faceStride(Format format, uint32_t width, uint32_t height, uint32_t lev
     return (levels > 1 && bytes > 512) ? (bytes + 2047) & ~2047u : bytes;
 }
 
+// Cube textures as the GPU reads them (a descriptor's mip count field is levels - 1, never the "no mips" value):
+// every face is laid out as if it had every level down to 1 x 1 (block formats: a block at least), and starts on a
+// 2 KB boundary when it is at least 32 x 32 (block formats, 8-bit), 16 x 16 (16- and 32-bit) or 8 x 8 (64-bit), else
+// on 4 bytes. With packed faces a one-level DXT1 256 cube showed the bytes of the texture after it on the device.
+uint32_t gpuCubeFaceStride(Format format, uint32_t width, uint32_t height)
+{
+    uint32_t bytes = 0;
+    for (uint32_t w = width, h = height; w && h; w /= 2, h /= 2)
+        bytes += (isBlock(format) ? ((w + 3) / 4) * ((h + 3) / 4) : w * h) * unitBytes(format);
+    const uint32_t bits = isBlock(format) ? 0 : unitBytes(format) * 8;
+    const bool align2k = (width >= 32 && height >= 32 && (isBlock(format) || bits <= 8))
+                      || (width >= 16 && height >= 16 && (bits == 16 || bits == 32))
+                      || (width >= 8 && height >= 8 && bits == 64);
+    return align2k ? (bytes + 2047) & ~2047u : (bytes + 3) & ~3u;
+}
+
 uint32_t totalBytes(Format format, uint32_t width, uint32_t height, uint32_t levels, bool cube)
 {
     return cube ? 5 * faceStride(format, width, height, levels) + chainBytes(format, width, height, levels)

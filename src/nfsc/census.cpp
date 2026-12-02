@@ -956,7 +956,7 @@ void sub_476d70(win32::WinApplication* app, x86::CPU& cpu)
 {
     if (census::g_tracking)
         census::released(census::HeapBlock, rc::ld32(cpu.esp + 4));
-    if (overlap::deferHeapFree(rc::ld32(cpu.esp + 4)))
+    if (overlap::deferHeapFree(rc::ld32(cpu.esp + 4), cpu))
     {
         cpu.esp += 4;
         return;

@@ -7,6 +7,8 @@
 namespace pf
 {
 
+struct LockState;
+
 // Unlock passes a contended mutex to a waiter: the first one (FIFO), or with priorityOrder the one with the highest
 // thread priority.
 class Mutex
@@ -19,6 +21,8 @@ public:
     void unlock();
     bool tryLock();
     SceUID handle() const { return m_id; }
+    // Kernel state (owner, count, waiters); false if the kernel has none.
+    bool state(LockState* state) const;
 
 private:
     Mutex(const Mutex&) = delete;
@@ -38,6 +42,8 @@ public:
     void lock();
     void unlock();
     bool tryLock();
+    // Kernel state (owner, count, waiters); false if the kernel has none.
+    bool state(LockState* state);
 
 private:
     LwMutex(const LwMutex&) = delete;
@@ -109,7 +115,8 @@ public:
     {
         PriorityHigh   = 64,
         PriorityNormal = 96,
-        PriorityLow    = 127
+        PriorityLow    = 127,
+        PriorityLowest = 191
     };
 
     enum Cpu
@@ -135,6 +142,8 @@ public:
     static int currentId();
     static bool setCurrentPriority(int priority);
     static bool setCurrentCpuMask(int cpuMask);
+    // Threads whose mask is Cpu3 alone get every priority this many steps lower (at most PriorityLowest).
+    static void setCore3Lower(int steps);
 
 private:
     Thread(const Thread&) = delete;
@@ -145,7 +154,36 @@ private:
     Entry   m_entry;
     void*   m_argument;
     bool    m_started;
+    uint32_t m_stackSize;
+    int     m_cpuMask;
 };
+
+// Kernel objects of the classes above that exist now, and the stack bytes of the existing threads.
+struct SyncCounts
+{
+    int         threads;
+    uint32_t    stackBytes;
+    int         semaphores;
+    int         mutexes;
+    int         lwMutexes;
+    int         condVars;
+};
+SyncCounts syncCounts();
+
+// State of a kernel mutex or lightweight mutex, for the hang watchdog.
+struct LockState
+{
+    char    name[32];
+    int     owner;      // kernel thread id, 0 when free
+    int     count;
+    int     waiters;
+    bool    lightweight;
+};
+// By kernel object id; false if the id is no mutex or lightweight mutex.
+bool lockState(SceUID id, LockState* state);
+// Calls visit for every Mutex and LwMutex that exists (the first 256 of each kind) and is held now. Kernel queries
+// only: no lock, no allocation.
+void forEachHeldLock(void (*visit)(const LockState& state, void* context), void* context);
 
 }
 

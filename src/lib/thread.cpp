@@ -6,6 +6,7 @@
 #include <platform/log.h>
 #include <platform/sync.h>
 #include <platform/time.h>
+#include <platform/watchdog.h>
 #include <nfsc_layout.h>
 #include <algorithm>
 #include <cstdio>
@@ -143,6 +144,7 @@ static void unregisterCurrentThread()
 
 std::vector<Thread::Shared*> Thread::s_live;
 static pf::LwMutex s_liveMutex("threads");
+static std::atomic<int> s_stateCount{0};
 
 Thread::Shared::Shared(WinApplication* app, x86::reg32 entryPoint, x86::reg32 parameter, x86::reg32 flags)
     :   m_refCount(1)
@@ -161,10 +163,12 @@ Thread::Shared::Shared(WinApplication* app, x86::reg32 entryPoint, x86::reg32 pa
     ,   m_cpu{}
 {
     m_ended->setThreadEnd(m_threadId);
+    s_stateCount.fetch_add(1, std::memory_order_relaxed);
 }
 
 Thread::Shared::~Shared()
 {
+    s_stateCount.fetch_sub(1, std::memory_order_relaxed);
     delete m_ended;
     delete m_thread;
     delete m_semaphore;
@@ -216,7 +220,9 @@ Thread::Thread(WinApplication *app, x86::reg32 method, x86::reg32 parameter, x86
     const char* const name = scheduler::threadName(entry);
     m_shared->m_lockFree = scheduler::lockFree(entry);
     m_shared->m_semaphore = new pf::Semaphore("thread_start",suspended ? 0 : 1);
-    m_shared->m_thread = new pf::Thread("guest",&run, m_shared, pf::Thread::PriorityNormal, s_hostStackSize,
+    char hostName[32];
+    snprintf(hostName, sizeof(hostName), "guest_%x_%s", unsigned(m_shared->m_threadId), name ? name : "unnamed");
+    m_shared->m_thread = new pf::Thread(hostName, &run, m_shared, pf::Thread::PriorityNormal, s_hostStackSize,
                                         pf::cores::mask(role));
     {
         pf::LwLockGuard guard(s_tableMutex);
@@ -345,6 +351,17 @@ void Thread::terminateAll()
     }
 }
 
+int Thread::liveCount()
+{
+    pf::LwLockGuard guard(s_liveMutex);
+    return int(s_live.size());
+}
+
+int Thread::stateCount()
+{
+    return s_stateCount.load(std::memory_order_relaxed);
+}
+
 void Thread::resume()
 {
     if (m_shared->m_semaphore)
@@ -433,8 +450,8 @@ int Thread::run(void* data)
             control->watch.store(scheduler::WatchEnded, std::memory_order_relaxed);
     }
     unregisterCurrentThread();
-    shared->m_ended->set();
     shared->m_finished.store(true);
+    shared->m_ended->set();
     return result;
 }
 
@@ -783,7 +800,7 @@ const char* watchText(const WatchedThread& thread)
 int stackCode(WinApplication* app, x86::reg32 esp, x86::reg32* found, int capacity)
 {
     const nfsc::layout::ImageSection& text = nfsc::layout::sections[0];
-    const x86::reg32 Words = 256;
+    const x86::reg32 Words = 1024;
     if (!MemMap::isGuestRange(esp, Words * 4))
         return 0;
     int count = 0;
@@ -806,16 +823,19 @@ void logThreads(WinApplication* app, const ThreadControl* owner)
         pf::sleepMs(10);
     if (!locked)
     {
-        pf::logInfo("watchdog: the thread table lock is held, guest threads not listed");
+        pf::watchdog::line("watchdog: the thread table lock is held, guest threads not listed");
         return;
     }
-    std::vector<WatchedThread> threads;
-    threads.reserve(s_guestControls.size() + s_hostControls.size());
+    // Copied without allocating; threads past the array's end are left out.
+    static WatchedThread s_threads[64];
+    int count = 0;
     for (const std::vector<std::unique_ptr<ThreadControl>>* list : { &s_hostControls, &s_guestControls })
     {
         for (const std::unique_ptr<ThreadControl>& control : *list)
         {
-            WatchedThread thread;
+            if (count == int(sizeof(s_threads) / sizeof(s_threads[0])))
+                break;
+            WatchedThread& thread = s_threads[count++];
             thread.guestId = control->guestId;
             thread.hostId = control->hostId;
             thread.entry = control->entry;
@@ -829,16 +849,18 @@ void logThreads(WinApplication* app, const ThreadControl* owner)
             thread.suspendCount = control->suspendCount.load(std::memory_order_relaxed);
             thread.startPending = control->startPending;
             thread.owner = control.get() == owner;
-            threads.push_back(thread);
         }
     }
     s_tableMutex.unlock();
 
-    for (const WatchedThread& thread : threads)
+    const int StackCodes = 16;
+    for (int t = 0; t < count; ++t)
     {
+        WatchedThread& thread = s_threads[t];
+        thread.name[sizeof(thread.name) - 1] = 0;
         // Registers of a thread that runs or blocked in guest code; the values may be a moment old.
         x86::reg32 esp = 0, lastShim = 0;
-        x86::reg32 code[8];
+        x86::reg32 code[StackCodes];
         int codeCount = 0;
         if (thread.cpu && thread.watch != WatchEnded && thread.watch != WatchIdle)
         {
@@ -847,16 +869,17 @@ void logThreads(WinApplication* app, const ThreadControl* owner)
             const x86::reg32 block = cpu->efs;
             if (MemMap::isGuestRange(block, teb::Size))
                 lastShim = app->getMemory<x86::reg32>(block + teb::LastShimCall);
-            codeCount = stackCode(app, esp, code, 8);
+            codeCount = stackCode(app, esp, code, StackCodes);
         }
-        char stack[8 * 11 + 1] = "";
+        static char s_stack[StackCodes * 11 + 1];
+        pf::watchdog::Text stack(s_stack, sizeof(s_stack));
         for (int i = 0; i < codeCount; ++i)
-            snprintf(stack + i * 11, sizeof(stack) - i * 11, " 0x%08x", code[i]);
-        pf::logInfo("watchdog: guest thread 0x%x '%s' entry 0x%08x host 0x%x priority %d suspend %d%s: %s; last shim "
-                    "call from 0x%08x; last lock release from 0x%08x (host %p); esp 0x%08x stack%s",
-                    thread.guestId, thread.name, thread.entry, unsigned(thread.hostId), thread.priority,
-                    thread.suspendCount, thread.owner ? " (lock owner)" : "", watchText(thread), lastShim,
-                    thread.caller, thread.hostCaller, esp, codeCount ? stack : " -");
+            stack.append(" 0x%08x", code[i]);
+        pf::watchdog::line("watchdog: guest thread 0x%x '%s' entry 0x%08x host 0x%x priority %d suspend %d%s: %s; "
+                           "last shim call from 0x%08x; last lock release from 0x%08x (host %p); esp 0x%08x stack%s",
+                           thread.guestId, thread.name, thread.entry, unsigned(thread.hostId), thread.priority,
+                           thread.suspendCount, thread.owner ? " (lock owner)" : "", watchText(thread), lastShim,
+                           thread.caller, thread.hostCaller, esp, codeCount ? stack.text() : " -");
     }
 }
 

@@ -1,15 +1,27 @@
 // Shadow casters (SHADOW_MAP_MESH world, CAR_SHADOW_MAP car, vs_1_1): the position by WorldViewProj (c0-c3). DEPTH
-// (SHADOW_MAP_MESH_DEPTH): also the clip z and w for the pixel program.
+// (SHADOW_MAP_MESH_DEPTH): also the clip z and w for the pixel program. GPU: c0-c3 hold the world matrix (clip
+// position: transform.h).
+
+#ifdef GPU
+#include "transform.h"
+#else
+#define BLOCK
+#endif
 
 void main(
     float4 aPosition,
-    uniform float4 uC[4],
+    uniform float4 uC[4] BLOCK,
 #ifdef DEPTH
     float2 out vTex1 : TEXCOORD1,
 #endif
     float4 out vPosition : POSITION)
 {
+#ifdef GPU
+    float4 gw[4] = { uC[0], uC[1], uC[2], uC[3] };
+    float4 h = gtClip(aPosition, gw);
+#else
     float4 h = float4(dot(aPosition, uC[0]), dot(aPosition, uC[1]), dot(aPosition, uC[2]), dot(aPosition, uC[3]));
+#endif
     vPosition = h;
 #ifdef DEPTH
     vTex1 = h.zw;

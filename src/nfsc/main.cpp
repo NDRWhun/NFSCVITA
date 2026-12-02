@@ -6,6 +6,7 @@
 #include "display.h"
 #include "input.h"
 #include "mixrate.h"
+#include "overlap.h"
 #include "pools.h"
 #include "streaming.h"
 #include "worldtex.h"
@@ -123,6 +124,7 @@ int main(int, char**)
     pf::Config::load(dataPath("nfscvita.cfg").c_str());
     pf::logSetConsole(pf::Config::getBool("tty_log", false));
     pf::cores::init();
+    pf::logSetAsync(pf::Config::getBool("log_async", false));
     pf::perf::init(pf::Config::getBool("perf_log", pf::Config::getBool("bench", false)));
     pf::watchdog::start();
 #ifdef NFSC_PGO_GENERATE
@@ -155,6 +157,7 @@ int main(int, char**)
         nfsc::audioupdate::configure();
         nfsc::display::configure();
         nfsc::defer::configure();
+        nfsc::overlap::configure();
         if (!win32::File::setCurrentDirectory(s_guestGameFolder))
             pf::fatal("%s (the game folder) is missing", s_guestGameFolder);
         app.execute();

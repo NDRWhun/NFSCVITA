@@ -14,9 +14,11 @@
 #include <winapi/support.h>
 #include <lib/heap.h>
 #include <platform/config.h>
+#include <platform/layers.h>
 #include <platform/log.h>
 #include <recomp.h>
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <map>
 #include <strings.h>
@@ -459,6 +461,7 @@ struct Block
     const bool              inArray;        // version is a word of the shared array
     uint32_t                own = 0;
     uint32_t&               version;        // value of the change counter at the last write
+    bool                    stateBound = false; // a pass state or sampler state of some effect reads it
     ~Block()
     {
         if (inArray)
@@ -629,6 +632,7 @@ public:
     Effect*     effect = nullptr;
     uint32_t    pass = 0;
     void dropped() const override;
+    void checkHeld() const override;
 };
 
 class Effect : public Object
@@ -660,11 +664,21 @@ public:
     const std::string& resourceName() const { return m_resourceName; }
     // The native renderer's table of pass index of a technique (built on first use); null when it has none.
     native::Pass* nativePass(x86::reg32 technique, uint32_t index);
+    // The table of the pass begun (BeginPass); null outside one or without a table.
+    native::Pass* activeNativePass();
     // The registers of a constant from its parameter's current value (the storage itself for whole registers).
     const float* constantRegisters(const ShaderConstant& constant, float* registers) const;
+    // SetMatrixArray and SetVectorArray without the call trace.
+    HRESULT storeMatrices(x86::reg32 handle, const float* matrices, UINT count)
+    {
+        return setMatrices(handle, matrices, count, false);
+    }
+    HRESULT storeVectors(x86::reg32 handle, const float* vectors, UINT count);
     static uint32_t changes()               { return s_changes; }
     // A draw of a pass without programs is dropped: logged once per technique.
     void logDrop(uint32_t pass) const;
+    // shadow_same_skip: the begun pass's constants whose registers hold their upload, against their parameters.
+    void checkHeld() const;
 
     HRESULT GetDesc(WinApplication* app, x86::CPU& cpu, DWORD* desc);
     HRESULT GetParameterDesc(WinApplication* app, x86::CPU& cpu, x86::reg32 handle, DWORD* desc);
@@ -763,6 +777,9 @@ private:
     void setTextureSlot(int p, uint32_t i, x86::reg32 texture);
     // Marks a parameter's value as changed (for CommitChanges).
     void touch(int p) { m_params[size_t(p)].block->version = ++s_changes; }
+    // After a numeric set of p (same: every value written equals the one it replaced): true when p is left unmarked
+    // (effect_same_skip, and no state reads its block).
+    bool keepVersion(int p, bool same) const;
 
     // States and shaders.
     bool parseState(Reader& r, uint32_t at, State& state);
@@ -814,6 +831,7 @@ private:
     std::vector<std::unique_ptr<native::Pass>> m_native;    // per pass: its table, once built
     std::vector<bool>           m_nativeBuilt;
     void buildNative(int pass, native::Pass& table);
+    void buildDirect(const Pass& pass, native::Pass& table) const;
     void nativeState(const State& state, uint32_t stage, native::Pass& table) const;
 };
 
@@ -835,6 +853,37 @@ namespace win32 { namespace d3d9
 void EffectPassProxy::dropped() const
 {
     effect->logDrop(pass);
+}
+
+void EffectPassProxy::checkHeld() const
+{
+    effect->checkHeld();
+}
+
+void Effect::checkHeld() const
+{
+    if (m_pass < 0)
+        return;
+    const Pass& pass = m_passes[size_t(m_pass)];
+    for (const int binding : { pass.vertexBinding, pass.pixelBinding })
+    {
+        if (binding < 0)
+            continue;
+        const ShaderBinding& shader = m_shaders[size_t(binding)];
+        for (const ShaderConstant& c : shader.constants)
+        {
+            if (!c.registerCount || c.layout == LayoutNone || !c.stamp || c.version != c.block->version)
+                continue;
+            const uint32_t count = std::min<uint32_t>(c.registerCount, 256);
+            if (!m_device->constantsHeld(shader.pixel, c.registerIndex, count, c.stamp))
+                continue;
+            float registers[4 * 256];
+            const float* values = constantRegisters(c, registers);
+            const float* bank = (shader.pixel ? m_device->pixelConstantsF() : m_device->vertexConstantsF())
+                              + 4 * c.registerIndex;
+            native::sameChecked(sameWords(bank, values, 4 * count), false, shader.pixel, c.registerIndex, count);
+        }
+    }
 }
 
 void Effect::logDrop(uint32_t p) const
@@ -1283,13 +1332,17 @@ void Effect::bindShaders()
                     for (const State& s : m_params[size_t(sampler.first)].samplerStates)
                     {
                         if (s.kind != StateLiteral && s.block)
+                        {
                             pass.commits.push_back(Commit{ s.block, nullptr, &s, sampler.second, false,
                                                            &s.block->version });
+                            const_cast<Block*>(s.block)->stateBound = true;
+                        }
                     }
             }
             else if (state.kind != StateLiteral && state.block)
             {
                 pass.commits.push_back(Commit{ state.block, nullptr, &state, 0, false, &state.block->version });
+                const_cast<Block*>(state.block)->stateBound = true;
             }
         }
     }
@@ -1457,6 +1510,7 @@ void Effect::uploadConstant(ShaderConstant& c, bool pixel)
     if (c.stamp && c.version == c.block->version && m_device->constantsHeld(pixel, c.registerIndex, count, c.stamp))
         return;
     c.version = c.block->version;
+    pf::layers::count(pf::layers::CountFxUploads);
     float registers[4 * 256];
     const float* values = c.imageVersion && c.imageVersion == c.version ? c.image.data()
                                                                        : constantRegisters(c, registers);
@@ -1608,6 +1662,8 @@ void Effect::captureState(WinApplication* app, x86::CPU& cpu, DWORD flags)
         m_savedFlags = flags & 4;
     }
     m_saved = m_savedTemplate;
+    pf::layers::count(pf::layers::CountFxBegins);
+    pf::layers::count(pf::layers::CountFxSaved, uint32_t(m_saved.size()));
     for (Saved& s : m_saved)
     {
         switch (s.kind)
@@ -1672,6 +1728,19 @@ native::Pass* Effect::nativePass(x86::reg32 handle, uint32_t index)
     return m_native[size_t(p)].get();
 }
 
+native::Pass* Effect::activeNativePass()
+{
+    if (m_pass < 0 || size_t(m_technique) >= m_techniques.size())
+        return nullptr;
+    const std::vector<int>& passes = m_techniques[size_t(m_technique)].passes;
+    for (size_t i = 0; i < passes.size(); ++i)
+    {
+        if (passes[i] == m_pass)
+            return nativePass(HandleTechnique + x86::reg32(m_technique), uint32_t(i));
+    }
+    return nullptr;
+}
+
 // A state as BeginPass applies it (stage: the sampler register of a sampler's block); not added when it applies
 // nothing the native renderer mirrors.
 void Effect::nativeState(const State& state, uint32_t stage, native::Pass& table) const
@@ -1725,6 +1794,7 @@ void Effect::buildNative(int p, native::Pass& table)
 {
     const Pass& pass = m_passes[size_t(p)];
     table.programs = EffectDraw{ 0, 0, NoEffect, 0 };
+    table.owner = this;
     const Technique& owner = m_techniques[pass.technique];
     table.passes = uint32_t(owner.passes.size());
     table.world = m_resourceName.compare(0, 9, "IDI_WORLD") == 0 || m_resourceName == "IDI_SKY_FX";
@@ -1787,6 +1857,7 @@ void Effect::buildNative(int p, native::Pass& table)
             constant.pixel = shader.pixel;
             constant.first = c.registerIndex;
             constant.count = uint16_t(std::min<uint32_t>(c.registerCount, 256));
+            constant.handle = HandleParam + x86::reg32(c.param);
             constant.version = &c.block->version;
             constant.effect = this;
             constant.constant = &c;
@@ -1810,7 +1881,77 @@ void Effect::buildNative(int p, native::Pass& table)
                 table.commits.push_back(native::PassOp{ native::OpConstant, uint16_t(k), &c.block->version });
         }
     }
+    buildDirect(pass, table);
     table.programs = pass.programs;
+}
+
+// The pass's parameters a run may write the constants of when they are set (native::DirectParam).
+void Effect::buildDirect(const Pass& pass, native::Pass& table) const
+{
+    table.directConstant.assign(table.constants.size(), 0);
+    std::vector<int> read;
+    for (const State& state : pass.states)
+    {
+        read.push_back(state.param);
+        if (state.kind != StateShader)
+            continue;
+        for (const auto& sampler : m_shaders[size_t(state.shader)].samplers)
+        {
+            read.push_back(sampler.first);
+            for (const State& s : m_params[size_t(sampler.first)].samplerStates)
+                read.push_back(s.param);
+        }
+    }
+    const auto overlaps = [&table](size_t k) {
+        const native::PassConstant& a = table.constants[k];
+        for (size_t j = 0; j < table.constants.size(); ++j)
+        {
+            const native::PassConstant& b = table.constants[j];
+            if (j != k && a.pixel == b.pixel && a.first < b.first + b.count && b.first < a.first + a.count)
+                return true;
+        }
+        return false;
+    };
+    for (size_t k = 0; k < table.constants.size() && table.direct.size() < native::MaxDirect; ++k)
+    {
+        const ShaderConstant& first = *static_cast<const ShaderConstant*>(table.constants[k].constant);
+        const int p = first.param;
+        bool seen = false;
+        for (const native::DirectParam& d : table.direct)
+            seen = seen || d.handle == HandleParam + x86::reg32(p);
+        if (seen || std::find(read.begin(), read.end(), p) != read.end())
+            continue;
+        const Param& q = m_params[size_t(p)];
+        const bool matrix = (q.cls == ClassMatrixRows || q.cls == ClassMatrixColumns) && q.rows == 4 && q.columns == 4;
+        const bool vector = q.cls == ClassVector && q.rows == 1 && q.columns == 4;
+        if (!q.floats || q.elements || (!matrix && !vector))
+            continue;
+        native::DirectParam d = {};
+        d.handle = HandleParam + x86::reg32(p);
+        d.kind = vector ? native::DirectVector : q.cls == ClassMatrixRows ? native::DirectRows : native::DirectColumns;
+        d.storage = slot(p, 0);
+        bool usable = true;
+        for (size_t j = k; j < table.constants.size() && usable; ++j)
+        {
+            const ShaderConstant& c = *static_cast<const ShaderConstant*>(table.constants[j].constant);
+            if (c.param != p)
+                continue;
+            const bool copy = c.layout == LayoutCopy && table.constants[j].count <= (vector ? 1u : 4u);
+            const bool transpose = c.layout == LayoutTranspose && matrix && table.constants[j].count <= 4;
+            usable = (copy || transpose) && d.targets < 2 && !overlaps(j);
+            if (usable)
+            {
+                d.constant[d.targets] = uint16_t(j);
+                d.transpose[d.targets] = transpose;
+                ++d.targets;
+            }
+        }
+        if (!usable)
+            continue;
+        for (uint8_t t = 0; t < d.targets; ++t)
+            table.directConstant[d.constant[t]] = 1;
+        table.direct.push_back(d);
+    }
 }
 
 // ---- Lookup --------------------------------------------------------------------------------------------------------
@@ -1891,6 +2032,42 @@ bool Effect::techniqueValid(int t) const
 
 // ---- Values --------------------------------------------------------------------------------------------------------
 
+// effect_same_skip (default 0): a numeric set that leaves the parameter's bytes as they were does not mark it changed,
+// unless a pass state reads its block. CommitChanges then uploads nothing for it, which equals uploading it: its
+// registers are uploaded again anyway when another write replaced them (the stamps), and else hold these bytes.
+namespace
+{
+
+bool sameSkip()
+{
+    static const bool s_skip = pf::Config::getBool("effect_same_skip", true);
+    return s_skip;
+}
+
+// Writes a slot from a float; returns whether its bytes stayed the same.
+bool storeFloat(uint8_t* at, uint8_t type, float value)
+{
+    uint32_t before, after;
+    memcpy(&before, at, 4);
+    fromFloat(at, type, value);
+    memcpy(&after, at, 4);
+    return before == after;
+}
+
+}
+
+bool Effect::keepVersion(int p, bool same) const
+{
+    pf::layers::count(pf::layers::CountFxSets);
+    if (!same)
+        return false;
+    pf::layers::count(pf::layers::CountFxSetsSame);
+    if (!sameSkip() || m_params[size_t(p)].block->stateBound)
+        return false;
+    pf::layers::count(pf::layers::CountFxSetsSkipped);
+    return true;
+}
+
 HRESULT Effect::setFloats(int p, const float* values, uint32_t count)
 {
     if (p < 0 || !numeric(p))
@@ -1899,9 +2076,11 @@ HRESULT Effect::setFloats(int p, const float* values, uint32_t count)
     const uint32_t n = std::min(count, slots(p));
     uint8_t* const storage = q.block->bytes.data() + q.offset;
     const uint8_t* const types = q.block->slotTypes.data() + (q.offset >> 2);
+    bool same = sameSkip() || pf::layers::on();
     for (uint32_t i = 0; i < n; ++i)
-        fromFloat(storage + 4 * i, types[i], values[i]);
-    touch(p);
+        same = storeFloat(storage + 4 * i, types[i], values[i]) && same;
+    if (!keepVersion(p, same))
+        touch(p);
     return D3D_OK;
 }
 
@@ -1940,6 +2119,9 @@ HRESULT Effect::setMatrices(x86::reg32 handle, const float* matrices, UINT count
     const int* targets = info.elements ? info.members.data() : &p;
     const size_t targetCount = info.elements ? info.members.size() : 1;
     bool rows4x4 = true;
+    // Whether the bytes stayed the same, found only for effect_same_skip or fx_profile.
+    const bool check = sameSkip() || pf::layers::on();
+    bool same = check;
     for (UINT k = 0; k < count && k < targetCount; ++k)
     {
         const Param& q = m_params[size_t(targets[k])];
@@ -1952,9 +2134,21 @@ HRESULT Effect::setMatrices(x86::reg32 handle, const float* matrices, UINT count
         {
             // A 4x4 float matrix: its 16 words as given, or transposed.
             if (byColumns == transpose)
+            {
+                same = same && sameWords(values, m, 16);
                 memcpy(values, m, 64);
+            }
+            else if (check)
+            {
+                float t[16];
+                transposeWords(t, m);
+                same = same && sameWords(values, t, 16);
+                memcpy(values, t, 64);
+            }
             else
+            {
                 transposeWords(values, m);
+            }
             rows4x4 = rows4x4 && !byColumns;
             continue;
         }
@@ -1963,9 +2157,12 @@ HRESULT Effect::setMatrices(x86::reg32 handle, const float* matrices, UINT count
             for (uint32_t column = 0; column < columns; ++column)
             {
                 const uint32_t i = byColumns ? column * rows + row : row * columns + column;
-                fromFloat(values + 4 * i, types[i], transpose ? m[column * 4 + row] : m[row * 4 + column]);
+                same = storeFloat(values + 4 * i, types[i], transpose ? m[column * 4 + row] : m[row * 4 + column])
+                    && same;
             }
     }
+    if (keepVersion(p, same))
+        return D3D_OK;
     const uint32_t before = m_params[size_t(p)].block->version;
     touch(p);
     if (rows4x4 && m_pass >= 0 && m_fused)
@@ -2422,6 +2619,11 @@ HRESULT Effect::SetVectorArray(WinApplication* app, x86::CPU& cpu, x86::reg32 ha
     RC_USE(cpu);
     D3D9_TRACE(direct::TraceEffectVectors, uint32_t(uintptr_t(this)), handle, count, 0, 0, 0, vectors,
                vectors ? 4 * count : 0);
+    return storeVectors(handle, vectors, count);
+}
+
+HRESULT Effect::storeVectors(x86::reg32 handle, const float* vectors, UINT count)
+{
     const int p = param(handle);
     if (p < 0 || !numeric(p) || !vectors)
         return D3DERR_INVALIDCALL;
@@ -2430,15 +2632,22 @@ HRESULT Effect::SetVectorArray(WinApplication* app, x86::CPU& cpu, x86::reg32 ha
     const uint32_t n = slots(p);
     uint8_t* const values = q.block->bytes.data() + q.offset;
     const uint8_t* const types = q.block->slotTypes.data() + (q.offset >> 2);
+    bool same = sameSkip() || pf::layers::on();
     if (q.floats && columns == 4)
-        memcpy(values, vectors, 4 * std::min<size_t>(size_t(count) * 4, n));
+    {
+        const size_t words = std::min<size_t>(size_t(count) * 4, n);
+        same = same && sameWords(values, vectors, uint32_t(words));
+        memcpy(values, vectors, 4 * words);
+    }
     else
     {
         for (UINT k = 0; k < count; ++k)
             for (uint32_t c = 0; c < columns && c < 4 && k * columns + c < n; ++c)
-                fromFloat(values + 4 * (k * columns + c), types[k * columns + c], vectors[4 * k + c]);
+                same = storeFloat(values + 4 * (k * columns + c), types[k * columns + c], vectors[4 * k + c])
+                    && same;
     }
-    touch(p);
+    if (!keepVersion(p, same))
+        touch(p);
     return D3D_OK;
 }
 
@@ -2712,9 +2921,12 @@ HRESULT Effect::CommitChanges(WinApplication* app, x86::CPU& cpu)
 {
     D3D9_TRACE(direct::TraceEffectCommit, uint32_t(uintptr_t(this)));
     D3D9_TRACE_SUSPEND();
+    pf::layers::count(pf::layers::CountFxCommits);
     // No parameter of any effect set since: nothing to apply.
     if (m_pass < 0 || m_applied == s_changes)
         return D3D_OK;
+    pf::layers::count(pf::layers::CountFxScans);
+    pf::layers::count(pf::layers::CountFxOps, uint32_t(m_passes[size_t(m_pass)].commits.size()));
     const uint32_t since = m_applied;
     for (const Commit& c : m_passes[size_t(m_pass)].commits)
     {
@@ -2873,6 +3085,14 @@ Pass* pass(x86::reg32 effect, x86::reg32 technique, uint32_t index)
     return static_cast<Effect*>(object)->nativePass(technique, index);
 }
 
+Pass* activePass(x86::reg32 effect)
+{
+    Object* object = lookup(effect);
+    if (!object || object->kind() != KindEffect)
+        return nullptr;
+    return static_cast<Effect*>(object)->activeNativePass();
+}
+
 const float* nativeRegisters(const PassConstant& constant, float* scratch)
 {
     return static_cast<const Effect*>(constant.effect)->constantRegisters(
@@ -2882,6 +3102,43 @@ const float* nativeRegisters(const PassConstant& constant, float* scratch)
 uint32_t changes()
 {
     return Effect::changes();
+}
+
+bool sameCheck()
+{
+    static const bool s_check = pf::Config::getBool("shadow_same_skip", false);
+    return s_check;
+}
+
+namespace
+{
+
+std::atomic<uint64_t> s_sameChecked{0}, s_sameDiffer{0};
+
+}
+
+void sameChecked(bool equal, bool run, bool pixel, uint32_t first, uint32_t count)
+{
+    const uint64_t checked = s_sameChecked.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (!equal)
+    {
+        const uint64_t differ = s_sameDiffer.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (differ <= 16)
+            pf::logInfo("shadow_same_skip: %s %s registers %u-%u differ from their parameter", run ? "run" : "effect",
+                        pixel ? "pixel" : "vertex", unsigned(first), unsigned(first + count - 1));
+    }
+    if (checked % 200000 == 0)
+        pf::logInfo("shadow_same_skip: %llu constants compared, %llu differ", static_cast<unsigned long long>(checked),
+                    static_cast<unsigned long long>(s_sameDiffer.load(std::memory_order_relaxed)));
+}
+
+void setParameter(const void* owner, x86::reg32 handle, const float* values, bool matrix)
+{
+    Effect* effect = static_cast<Effect*>(const_cast<void*>(owner));
+    if (matrix)
+        effect->storeMatrices(handle, values, 1);
+    else
+        effect->storeVectors(handle, values, 1);
 }
 
 }

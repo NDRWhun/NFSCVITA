@@ -28,6 +28,9 @@ void configure();
 // Game thread at MainLoop's first flush, after the frame's barrier: the activation that ServiceGameState left while
 // a display call ran beside it.
 void afterBarrier(win32::WinApplication* app, x86::CPU& cpu);
+// Game thread at MainLoop's barrier before FEManager::Update, after the deferred resource service and file callbacks:
+// MainLoop's TrackStreamer::ServiceNonGameState left for it (stream_unactivate_defer).
+void deferredNonGameState(win32::WinApplication* app, x86::CPU& cpu);
 
 }}
 

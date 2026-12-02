@@ -2,7 +2,9 @@
 #include <platform/log.h>
 #include <platform/sync.h>
 #include <platform/time.h>
+#include <platform/watchdog.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <string>
 #include <unordered_map>
@@ -35,6 +37,7 @@ static pf::LwMutex*                 s_lock = nullptr;
 static std::vector<EventWaiter*>    s_waiters;      // every registered waiter, for broadcastTerminate
 static std::vector<pf::Semaphore*>  s_semaphores;   // idle wake-up semaphores, count 0
 static std::unordered_map<x86::reg32, Event*> s_handles;
+static std::atomic<int>             s_liveCount{0};
 
 static void wake(EventWaiter& waiter)
 {
@@ -55,6 +58,12 @@ Event::Event(Kind kind, bool initialState, x86::reg32 count, x86::reg32 maximum)
     ,   m_owner(0)
     ,   m_threadEnd(0)
 {
+    s_liveCount.fetch_add(1, std::memory_order_relaxed);
+}
+
+int Event::liveCount()
+{
+    return s_liveCount.load(std::memory_order_relaxed);
 }
 
 void Event::setThreadEnd(x86::reg32 threadId)
@@ -71,51 +80,57 @@ void Event::logWaiters()
         pf::sleepMs(10);
     if (!locked)
     {
-        pf::logInfo("watchdog: the wait lock is held, blocked waits not listed");
+        pf::watchdog::line("watchdog: the wait lock is held, blocked waits not listed");
         return;
     }
-    // Lines are built under the lock and logged after it.
-    std::vector<std::string> lines;
+    // Lines are built under the lock in fixed buffers and logged after it; waits past the last buffer are counted.
+    const int MaxLines = 32;
+    static char s_lines[MaxLines][640];
+    int count = 0, more = 0;
     for (const EventWaiter* waiter : s_waiters)
     {
-        char timeout[32] = "no timeout";
+        if (count == MaxLines)
+        {
+            ++more;
+            continue;
+        }
+        pf::watchdog::Text text(s_lines[count++], sizeof(s_lines[0]));
+        text.append("watchdog: thread 0x%x waits for %s of %u object(s), ", waiter->threadId,
+                    waiter->waitAll ? "all" : "one", unsigned(waiter->count));
         if (waiter->timeout >= 0)
-            snprintf(timeout, sizeof(timeout), "timeout %d ms", int(waiter->timeout));
-        char text[640];
-        int length = snprintf(text, sizeof(text), "watchdog: thread 0x%x waits for %s of %u object(s), %s:",
-                              waiter->threadId, waiter->waitAll ? "all" : "one", unsigned(waiter->count), timeout);
-        for (size_t i = 0; i < waiter->count && length > 0 && length < int(sizeof(text)); ++i)
+            text.append("timeout %d ms:", int(waiter->timeout));
+        else
+            text.append("no timeout:");
+        for (size_t i = 0; i < waiter->count; ++i)
         {
             const Event* e = waiter->events[i];
             const x86::reg32 handle = waiter->handles[i];
-            const size_t room = sizeof(text) - size_t(length);
             if (!e)
-                length += snprintf(text + length, room, " 0x%x closed;", handle);
+                text.append(" 0x%x closed;", handle);
             else if (e->m_threadEnd)
-                length += snprintf(text + length, room, " 0x%x end of thread 0x%x (%s);", handle, e->m_threadEnd,
-                                   e->m_isSet ? "ended" : "running");
+                text.append(" 0x%x end of thread 0x%x (%s);", handle, e->m_threadEnd, e->m_isSet ? "ended" : "running");
             else if (e->m_kind == Semaphore)
-                length += snprintf(text + length, room, " 0x%x semaphore count %u of %u;", handle, e->m_count,
-                                   e->m_maximum);
+                text.append(" 0x%x semaphore count %u of %u;", handle, e->m_count, e->m_maximum);
             else if (e->m_kind == Mutex)
-                length += snprintf(text + length, room, " 0x%x mutex owner 0x%x count %u;", handle, e->m_owner,
-                                   e->m_count);
+                text.append(" 0x%x mutex owner 0x%x count %u;", handle, e->m_owner, e->m_count);
             else
-                length += snprintf(text + length, room, " 0x%x %s event %s;", handle,
-                                   e->m_kind == AutoReset ? "auto-reset" : "manual-reset", e->m_isSet ? "set" : "clear");
+                text.append(" 0x%x %s event %s;", handle, e->m_kind == AutoReset ? "auto-reset" : "manual-reset",
+                            e->m_isSet ? "set" : "clear");
         }
-        lines.emplace_back(text);
     }
     s_lock->unlock();
-    if (lines.empty())
-        pf::logInfo("watchdog: no thread waits in WaitFor*Object");
-    for (const std::string& line : lines)
-        pf::logInfo("%s", line.c_str());
+    if (count == 0)
+        pf::watchdog::line("watchdog: no thread waits in WaitFor*Object");
+    for (int i = 0; i < count; ++i)
+        pf::watchdog::line("%s", s_lines[i]);
+    if (more)
+        pf::watchdog::line("watchdog: %d more waits not listed", more);
 }
 
 // A wait still registered goes on without the object, as a wait on a closed handle does on Windows.
 Event::~Event()
 {
+    s_liveCount.fetch_sub(1, std::memory_order_relaxed);
     pf::LwLockGuard guard(*s_lock);
     for (x86::reg32 handle : m_handles)
         s_handles.erase(handle);

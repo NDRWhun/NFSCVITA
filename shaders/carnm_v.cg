@@ -3,6 +3,13 @@
 // cvDiffuseRange c22, cvEnvmapMin c23, cvEnvmapRange c24, cvPowers c25, cvClampAndScales c26, cvFlakes c27. Outputs:
 // the view-space reflection, the texture coordinate and mip bias, the eye direction and flake factor, the normal with
 // the vertex fog factor, the tangent, the harmonic diffuse colour (not clamped before use) and the envmap colour.
+// GPU: c10-c13 hold the world matrix (clip position: transform.h).
+
+#ifdef GPU
+#include "transform.h"
+#else
+#define BLOCK
+#endif
 
 // The lit instruction's z: x > 0 and y > 0 ? y^w (w clamped to +-127.9961) : 0.
 float litZ(float x, float y, float w)
@@ -21,7 +28,7 @@ void main(
     float4 aNormal,
     float4 aTex0,
     float4 aTangent,
-    uniform float4 uC[28],
+    uniform float4 uC[28] BLOCK,
     float4 out vPosition : POSITION,
     float4 out vColor : COLOR0,
     float4 out vColor1 : COLOR1,
@@ -32,8 +39,14 @@ void main(
     float4 out vTex5 : TEXCOORD5)
 {
     float3 n = aNormal.xyz;
+#ifdef GPU
+    float4 gw[4] = { uC[10], uC[11], uC[12], uC[13] };
+    vPosition = gtClip(aPosition, gw);
+    float z = vPosition.z;
+#else
     float z = dot(aPosition, uC[12]);
     vPosition = float4(dot(aPosition, uC[10]), dot(aPosition, uC[11]), z, dot(aPosition, uC[13]));
+#endif
 
     float f = min(max((-z + uC[17].x) * uC[17].y, 0.0), 1.0);
     float g = -f + 1.0;

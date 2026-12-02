@@ -25,6 +25,17 @@ struct Rect
     void unite(const Rect& r);
 };
 
+// Memory blocks of the GPU heaps and frame pools by kind of memory, and what the two heaps hold and use.
+struct MemoryCounts
+{
+    uint32_t    blocks;
+    uint32_t    mainBytes;
+    uint32_t    phycontBytes;
+    uint32_t    cdramBytes;
+    uint32_t    textureUsed, textureHeld;
+    uint32_t    bufferUsed, bufferHeld;
+};
+
 class Device
 {
 public:
@@ -81,6 +92,7 @@ public:
     void release(render::TextureStorage* texture);
     void release(render::DepthStorage* depth);
     void release(render::BufferStorage* buffer);
+    MemoryCounts memoryCounts();
 
 private:
     Device();

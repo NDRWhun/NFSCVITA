@@ -5,7 +5,14 @@
 // the texture coordinate, the vector to the headlight, its dot products with the world tangent, bitangent and
 // normal (the pixel's normal-map normal weighs them) with the facing gain of upward normals, the world z of those
 // three with the sky-light weight of the object normal, and the dot products with the headlight direction and up
-// direction.
+// direction. GPU: c0-c3 hold the world matrix; the clip position, world position and p0-p2 come from it
+// (transform.h).
+
+#ifdef GPU
+#include "transform.h"
+#else
+#define BLOCK
+#endif
 
 // The lit instruction's z: x > 0 and y > 0 ? y^w (w clamped to +-127.9961) : 0.
 float litZ(float x, float y, float w)
@@ -25,9 +32,9 @@ void main(
     float4 aColor,
     float2 aTex0,
     float4 aTangent,
-    uniform float4 uC[11],
-    uniform float4 uP[7],
-    uniform float4 uFog,
+    uniform float4 uC[11] BLOCK,
+    uniform float4 uP[7] BLOCK,
+    uniform float4 uFog BLOCK,
     float4 out vPosition : POSITION,
     float4 out vColor : COLOR0,
     float4 out vColor1 : COLOR1,
@@ -38,8 +45,14 @@ void main(
     half2 out vTex4 : TEXCOORD4_HALF)
 {
     float4 color = aColor.zyxw;
+#ifdef GPU
+    float4 gw[4] = { uC[0], uC[1], uC[2], uC[3] };
+    vPosition = gtClip(aPosition, gw);
+    float z = vPosition.z;
+#else
     float z = dot(aPosition, uC[2]);
     vPosition = float4(dot(aPosition, uC[0]), dot(aPosition, uC[1]), z, dot(aPosition, uC[3]));
+#endif
     float power = uC[9].x;
     float3 raised = float3(litZ(color.x, color.x, power), litZ(color.y, color.y, power),
                            litZ(color.z, color.z, power));
@@ -53,10 +66,19 @@ void main(
 
     // World tangent frame (cmWorldMatTranspose rows weighted by the object vector).
     float3 bitangent = cross(aNormal, aTangent.xyz) * aTangent.w;
+#ifdef GPU
+    float3 r0, r1, r2;
+    gtRotation(gw, r0, r1, r2);
+    float3 t = r0 * aTangent.x + r1 * aTangent.y + r2 * aTangent.z;
+    float3 b = r0 * bitangent.x + r1 * bitangent.y + r2 * bitangent.z;
+    float3 n = r0 * aNormal.x + r1 * aNormal.y + r2 * aNormal.z;
+    float3 world = gtWorld(aPosition, gw);
+#else
     float3 t = uP[0].xyz * aTangent.x + uP[1].xyz * aTangent.y + uP[2].xyz * aTangent.z;
     float3 b = uP[0].xyz * bitangent.x + uP[1].xyz * bitangent.y + uP[2].xyz * bitangent.z;
     float3 n = uP[0].xyz * aNormal.x + uP[1].xyz * aNormal.y + uP[2].xyz * aNormal.z;
     float3 world = float3(dot(uC[4], aPosition), dot(uC[5], aPosition), dot(uC[6], aPosition));
+#endif
     float3 l = uP[6].xyz - world;
     vTex1 = l;
     float up = pow(saturate(aNormal.z), 14.0) * 2.0 + 1.0;

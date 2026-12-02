@@ -297,7 +297,7 @@ void loadSettings()
     s_worker = pf::Config::getBool("vp6_worker", true);
     s_gpu = pf::Config::getBool("vp6_gpu", true);
     s_core = pf::Config::getInt("vp6_core", 1);
-    const int cores = pf::cores::hasCore3() ? 4 : 3;
+    const int cores = pf::cores::core3For(pf::cores::UseMovie) ? 4 : 3;
     if (s_core >= cores)
         pf::logInfo("vp6: vp6_core=%d is not an application core; the game's decode thread decodes", s_core);
     if (s_core < 0 || s_core >= cores)

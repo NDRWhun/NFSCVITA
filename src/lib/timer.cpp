@@ -60,7 +60,7 @@ public:
         ,   m_firingId(0)
         ,   m_firingKilled(false)
         ,   m_thread("timer",&threadEntry, this, scheduler::hostPriorityOf(TimeCriticalPriority), 1024 * 1024,
-                     pf::cores::mask(pf::cores::Audio))
+                     pf::cores::mask(pf::cores::Timer))
     {
         m_thread.start();
     }

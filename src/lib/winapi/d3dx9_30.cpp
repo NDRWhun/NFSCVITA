@@ -6,6 +6,7 @@
 #include <winapi/support.h>
 #include <lib/guest.h>
 #include <lib/heap.h>
+#include <platform/config.h>
 #include <platform/log.h>
 #include <recomp.h>
 #include <algorithm>
@@ -1239,6 +1240,34 @@ bool blockAligned(const RECT& r, const d3d9::D3DSURFACE_DESC& desc)
            (!(r.bottom & 3) || uint32_t(r.bottom) == desc.Height);
 }
 
+// Matrix products on the vector unit (matrix_vector=1) while the rounding mode is to nearest.
+bool vectorProducts()
+{
+    static const bool s_setting = pf::Config::getBool("matrix_vector", true);
+    if (!s_setting)
+        return false;
+    uint32_t fpscr;
+    __asm__ volatile("vmrs %0, fpscr" : "=r"(fpscr));
+    return (fpscr & 0x00c00000u) == 0;
+}
+
+// Every element of a and b is zero or of magnitude in [2^-50, 2^51): then each product and partial sum is zero or
+// a normal number, so the vector unit (subnormals flushed, round to nearest) rounds every step as the scalar unit.
+bool vectorSafe(const float* a, const float* b)
+{
+    const uint32x4_t low = vdupq_n_u32(77), span = vdupq_n_u32(100), magnitude = vdupq_n_u32(0x7fffffffu);
+    uint32x4_t bad = vdupq_n_u32(0);
+    for (int k = 0; k < 8; ++k)
+    {
+        const uint32x4_t v = vandq_u32(vld1q_u32(reinterpret_cast<const uint32_t*>(k < 4 ? a : b) + 4 * (k & 3)),
+                                       magnitude);
+        const uint32x4_t outside = vcgtq_u32(vsubq_u32(vshrq_n_u32(v, 23), low), span);
+        bad = vorrq_u32(bad, vandq_u32(outside, vtstq_u32(v, v)));
+    }
+    const uint32x2_t folded = vorr_u32(vget_low_u32(bad), vget_high_u32(bad));
+    return (vget_lane_u32(folded, 0) | vget_lane_u32(folded, 1)) == 0;
+}
+
 }
 
 // ---- Math ----------------------------------------------------------------------------------------------------------
@@ -1250,6 +1279,26 @@ x86::reg32 D3DXMatrixMultiply(WinApplication* app, x86::CPU& cpu, x86::reg32 out
     RC_USE(cpu);
     if (!((out | a | b) & 3) && (out == a || disjointMatrices(out, a)) && (out == b || disjointMatrices(out, b)))
     {
+        if (vectorProducts() && vectorSafe(alignedFloats(a), alignedFloats(b)))
+        {
+            // b whole, then each row of a before that row of out is written; per element
+            // ((a_i0 b_0j + a_i1 b_1j) + a_i2 b_2j) + a_i3 b_3j, every product and sum rounded (no fused steps).
+            const float* pa = alignedFloats(a);
+            const float* pb = alignedFloats(b);
+            float* po = alignedFloatsOut(out);
+            const float32x4_t b0 = vld1q_f32(pb), b1 = vld1q_f32(pb + 4), b2 = vld1q_f32(pb + 8),
+                              b3 = vld1q_f32(pb + 12);
+            for (int i = 0; i < 16; i += 4)
+            {
+                const float32x4_t row = vld1q_f32(pa + i);
+                float32x4_t r = vmulq_lane_f32(b0, vget_low_f32(row), 0);
+                r = vaddq_f32(r, vmulq_lane_f32(b1, vget_low_f32(row), 1));
+                r = vaddq_f32(r, vmulq_lane_f32(b2, vget_high_f32(row), 0));
+                r = vaddq_f32(r, vmulq_lane_f32(b3, vget_high_f32(row), 1));
+                vst1q_f32(po + i, r);
+            }
+            return out;
+        }
         // Aligned: b whole, then each row of a just before the same row of out is written; the same operations.
         const float* pa = alignedFloats(a);
         const float* pb = alignedFloats(b);

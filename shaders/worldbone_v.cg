@@ -1,14 +1,21 @@
 // Skinned world objects (WORLDBONE world, vs_1_1). Registers: camBlendMatrices c0-c63, WorldViewProj c64-c67
 // (c68-c71: the unread lighting constants). The
 // position skinned by three bones (blended in the order y, x, z) and the texture coordinate; the lighting outputs
-// of the shader are not read by its pixel shader and are left out.
+// of the shader are not read by its pixel shader and are left out. GPU: c64-c67 hold the world matrix (clip position:
+// transform.h).
+
+#ifdef GPU
+#include "transform.h"
+#else
+#define BLOCK
+#endif
 
 void main(
     float3 aPosition,
     float2 aTex0,
     float3 aWeight,
     float3 aIndex,
-    uniform float4 uC[72],
+    uniform float4 uC[72] BLOCK,
     float4 out vPosition : POSITION,
     float2 out vTex0 : TEXCOORD0)
 {
@@ -22,6 +29,11 @@ void main(
         m[i] = uC[i + bone.z] * aWeight.z + b;
     }
     float4 skinned = float4(dot(p, m[0]), dot(p, m[1]), dot(p, m[2]), dot(p, m[3]));
+#ifdef GPU
+    float4 gw[4] = { uC[64], uC[65], uC[66], uC[67] };
+    vPosition = gtClip(skinned, gw);
+#else
     vPosition = float4(dot(skinned, uC[64]), dot(skinned, uC[65]), dot(skinned, uC[66]), dot(skinned, uC[67]));
+#endif
     vTex0 = aTex0;
 }

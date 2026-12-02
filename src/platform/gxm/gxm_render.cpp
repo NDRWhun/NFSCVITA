@@ -23,6 +23,14 @@
     X(car_v_branch) X(glass_v_branch) X(glasslow_v_branch) X(carnm_v_branch) X(world_v_branch) X(worldlow_v_branch) \
     X(prelit_v_branch) X(worldnm_v_branch) X(road_v_branch) X(carnm1_v_branch) X(glass1_v_branch) X(road1_v_branch) \
     X(world1_v_branch) X(worldnm1_v_branch) \
+    X(worldgpu_v) X(worldlowgpu_v) X(prelitgpu_v) X(skygpu_v) X(worldnmgpu_v) X(roadgpu_v) X(worldbonegpu_v) \
+    X(watergpu_v) X(ghostgpu_v) X(castergpu_v) X(casterdepthgpu_v) X(depthgpu_v) X(depthskinnedgpu_v) X(cargpu_v) \
+    X(glassgpu_v) X(glasslowgpu_v) X(carnmgpu_v) X(ucapgpu_v) X(carnm1gpu_v) X(glass1gpu_v) X(road1gpu_v) \
+    X(world1gpu_v) X(worldnm1gpu_v) X(ucap1gpu_v) \
+    X(cargpu_v_branch) X(glassgpu_v_branch) X(glasslowgpu_v_branch) X(carnmgpu_v_branch) X(worldgpu_v_branch) \
+    X(worldlowgpu_v_branch) X(prelitgpu_v_branch) X(worldnmgpu_v_branch) X(roadgpu_v_branch) \
+    X(carnm1gpu_v_branch) X(glass1gpu_v_branch) X(road1gpu_v_branch) X(world1gpu_v_branch) \
+    X(worldnm1gpu_v_branch) \
     NFSC_FRAGMENT(X, fe_f) NFSC_FRAGMENT(X, femask_f) NFSC_FRAGMENT(X, filter1_f) NFSC_FRAGMENT(X, filter2_f) \
     NFSC_FRAGMENT(X, filter3_f) NFSC_FRAGMENT(X, filter4_f) NFSC_FRAGMENT(X, filterlum_f) \
     NFSC_FRAGMENT(X, filterpremul_f) NFSC_FRAGMENT(X, screenfilter_f) NFSC_FRAGMENT(X, screenfiltergain_f) \
@@ -218,15 +226,95 @@ void* HostArena::allocate(uint32_t size)
     return p;
 }
 
+// ---- GPU memory blocks ---------------------------------------------------------------------------------------------
+
+namespace
+{
+
+// Free main memory the GPU blocks leave for thread stacks (1 MB per guest thread) and kernel objects.
+const uint32_t MainHeadroom = 4 * 1024 * 1024;
+
+enum BlockKind { KindMain, KindPhycont, KindCdram, KindCount };
+
+std::atomic<uint32_t> s_blockCount{0};
+std::atomic<uint32_t> s_blockBytes[KindCount] = {};
+
+BlockKind blockKind(SceKernelMemBlockType type)
+{
+    if (type == SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW)
+        return KindCdram;
+    if (type == SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW || type == SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW)
+        return KindPhycont;
+    return KindMain;
+}
+
+const char* kindName(SceKernelMemBlockType type)
+{
+    static const char* const names[KindCount] = { "main memory", "physically contiguous memory", "CDRAM" };
+    return names[blockKind(type)];
+}
+
+}
+
+uint32_t blockBytes(SceKernelMemBlockType type, uint32_t size)
+{
+    const BlockKind kind = blockKind(type);
+    return alignUp(size, kind == KindCdram ? 256 * 1024 : kind == KindPhycont ? 1024 * 1024 : 4096);
+}
+
+bool allocBlock(const char* name, SceKernelMemBlockType type, uint32_t size, uint32_t attributes, SceUID* uid,
+                uint8_t** base)
+{
+    const BlockKind kind = blockKind(type);
+    if (kind == KindMain)
+    {
+        SceKernelFreeMemorySizeInfo info;
+        info.size = sizeof(info);
+        if (sceKernelGetFreeMemorySize(&info) < 0 || info.size_user < 0
+            || uint32_t(info.size_user) < MainHeadroom || uint32_t(info.size_user) - MainHeadroom < size)
+            return false;
+    }
+    const uint32_t start = perf::enabled() ? perf::now() : 0;
+    *uid = sceKernelAllocMemBlock(name, type, size, nullptr);
+    if (*uid < 0)
+        return false;
+    void* memory = nullptr;
+    sceKernelGetMemBlockBase(*uid, &memory);
+    if (sceGxmMapMemory(memory, size, SceGxmMemoryAttribFlags(attributes)) < 0)
+    {
+        sceKernelFreeMemBlock(*uid);
+        return false;
+    }
+    if (perf::enabled())
+        perf::memoryBlock(name, start, perf::now() - start);
+    *base = static_cast<uint8_t*>(memory);
+    s_blockCount.fetch_add(1, std::memory_order_relaxed);
+    s_blockBytes[kind].fetch_add(size, std::memory_order_relaxed);
+    return true;
+}
+
+void freeBlock(SceKernelMemBlockType type, SceUID uid, uint8_t* base, uint32_t size)
+{
+    sceGxmUnmapMemory(base);
+    sceKernelFreeMemBlock(uid);
+    s_blockCount.fetch_sub(1, std::memory_order_relaxed);
+    s_blockBytes[blockKind(type)].fetch_sub(size, std::memory_order_relaxed);
+}
+
+void blockCounts(MemoryCounts* counts)
+{
+    counts->blocks = s_blockCount.load(std::memory_order_relaxed);
+    counts->mainBytes = s_blockBytes[KindMain].load(std::memory_order_relaxed);
+    counts->phycontBytes = s_blockBytes[KindPhycont].load(std::memory_order_relaxed);
+    counts->cdramBytes = s_blockBytes[KindCdram].load(std::memory_order_relaxed);
+}
+
 // ---- FramePool -----------------------------------------------------------------------------------------------------
 
 FramePool::~FramePool()
 {
     for (Chunk& c : m_chunks)
-    {
-        sceGxmUnmapMemory(c.base);
-        sceKernelFreeMemBlock(c.uid);
-    }
+        freeBlock(c.type, c.uid, c.base, c.size);
 }
 
 void FramePool::begin(uint32_t frameIndex, Finished finished, void* context)
@@ -249,22 +337,27 @@ int FramePool::freeChunk(uint32_t minimum)
             return int(i);
         }
     }
-    uint32_t size = alignUp(std::max(minimum, m_chunkSize), 4096);
-    SceUID uid = sceKernelAllocMemBlock(m_name, SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, size, nullptr);
-    if (uint32_t(uid) == uint32_t(SCE_KERNEL_ERROR_NO_FREE_PHYSICAL_PAGE))
+    // Main memory while its headroom lasts, then physically contiguous memory, then CDRAM.
+    const SceKernelMemBlockType types[] = { SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW,
+                                            SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW,
+                                            SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW };
+    for (SceKernelMemBlockType type : types)
     {
-        size = alignUp(size, 1024 * 1024);
-        uid = sceKernelAllocMemBlock(m_name, SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW, size, nullptr);
+        const uint32_t size = blockBytes(type, std::max(minimum, m_chunkSize));
+        SceUID uid = -1;
+        uint8_t* base = nullptr;
+        if (!allocBlock(m_name, type, size, SCE_GXM_MEMORY_ATTRIB_READ, &uid, &base))
+            continue;
+        m_chunks.push_back(Chunk{ uid, base, size, 0, 0, type });
+        logInfo("gxm: %s pool +%u KB in %s", m_name, size / 1024, kindName(type));
+        return int(m_chunks.size() - 1);
     }
-    if (uid < 0)
-        fatal("gxm: %s: out of memory for %u KB: 0x%08x", m_name, size / 1024, uid);
-    void* base = nullptr;
-    sceKernelGetMemBlockBase(uid, &base);
-    if (sceGxmMapMemory(base, size, SCE_GXM_MEMORY_ATTRIB_READ) < 0)
-        fatal("gxm: %s: sceGxmMapMemory failed", m_name);
-    m_chunks.push_back(Chunk{ uid, static_cast<uint8_t*>(base), size, 0, 0 });
-    logInfo("gxm: %s pool +%u KB", m_name, size / 1024);
-    return int(m_chunks.size() - 1);
+    SceKernelFreeMemorySizeInfo info;
+    info.size = sizeof(info);
+    sceKernelGetFreeMemorySize(&info);
+    fatal("gxm: %s: out of memory for %u KB (free main %d KB, physically contiguous %d KB, CDRAM %d KB)", m_name,
+          blockBytes(SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, std::max(minimum, m_chunkSize)) / 1024,
+          info.size_user / 1024, info.size_phycont / 1024, info.size_cdram / 1024);
 }
 
 void* FramePool::allocate(uint32_t size, uint32_t alignment)
@@ -299,8 +392,9 @@ void* FramePool::take(uint32_t minimum, uint32_t* size)
 
 // ---- GpuHeap -------------------------------------------------------------------------------------------------------
 
-GpuHeap::GpuHeap(const char* name, SceKernelMemBlockType type, uint32_t chunkSize, uint32_t attributes)
-    :   m_name(name), m_type(type), m_chunkSize(chunkSize), m_attributes(attributes)
+GpuHeap::GpuHeap(const char* name, std::initializer_list<SceKernelMemBlockType> types, uint32_t chunkSize,
+                 uint32_t attributes)
+    :   m_name(name), m_types(types), m_chunkSize(chunkSize), m_attributes(attributes)
 {
 }
 
@@ -308,48 +402,43 @@ GpuHeap::~GpuHeap()
 {
     for (Chunk* c : m_chunks)
     {
-        sceGxmUnmapMemory(c->base);
-        sceKernelFreeMemBlock(c->uid);
+        freeBlock(c->type, c->uid, c->base, c->size);
         delete c;
     }
 }
 
 bool GpuHeap::addChunk(uint32_t minimum)
 {
-    // A full chunk of the heap's own memory first, then a full chunk of CDRAM, then just enough of either.
-    const SceKernelMemBlockType cdram = SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW;
-    const struct { SceKernelMemBlockType type; uint32_t want; } tries[] = {
-        { m_type, std::max(minimum, m_chunkSize) }, { cdram, std::max(minimum, m_chunkSize) },
-        { m_type, minimum }, { cdram, minimum },
-    };
-    SceUID uid = -1;
-    uint32_t size = 0;
-    SceKernelMemBlockType type = m_type;
-    for (const auto& t : tries)
+    for (const uint32_t want : { std::max(minimum, m_chunkSize), minimum })
     {
-        if (uid >= 0)
-            break;
-        type = t.type;
-        size = alignUp(t.want, type == cdram ? 256 * 1024 : 4096);
-        uid = sceKernelAllocMemBlock(m_name, type, size, nullptr);
+        for (SceKernelMemBlockType type : m_types)
+        {
+            const uint32_t size = blockBytes(type, want);
+            SceUID uid = -1;
+            uint8_t* base = nullptr;
+            if (!allocBlock(m_name, type, size, m_attributes, &uid, &base))
+                continue;
+            Chunk* c = new Chunk{ uid, base, size, type, {} };
+            c->holes[0] = size;
+            m_chunks.push_back(c);
+            m_heldBytes.fetch_add(size, std::memory_order_relaxed);
+            logInfo("gxm: %s heap +%u KB in %s", m_name, size / 1024, kindName(type));
+            return true;
+        }
     }
-    if (uid < 0)
+    SceKernelFreeMemorySizeInfo info;
+    info.size = sizeof(info);
+    sceKernelGetFreeMemorySize(&info);
+    logError("gxm: %s heap cannot grow by %u KB (free main %d KB, physically contiguous %d KB, CDRAM %d KB)", m_name,
+             alignUp(minimum, 4096) / 1024, info.size_user / 1024, info.size_phycont / 1024, info.size_cdram / 1024);
+    return false;
+}
+
+void GpuHeap::reserve(uint32_t bytes)
+{
+    while (held() < bytes && addChunk(m_chunkSize))
     {
-        logError("gxm: %s heap cannot grow by %u KB (0x%08x)", m_name, alignUp(minimum, 4096) / 1024, unsigned(uid));
-        return false;
     }
-    void* base = nullptr;
-    sceKernelGetMemBlockBase(uid, &base);
-    if (sceGxmMapMemory(base, size, SceGxmMemoryAttribFlags(m_attributes)) < 0)
-    {
-        sceKernelFreeMemBlock(uid);
-        return false;
-    }
-    Chunk* c = new Chunk{ uid, static_cast<uint8_t*>(base), size, {} };
-    c->holes[0] = size;
-    m_chunks.push_back(c);
-    logInfo("gxm: %s heap +%u KB%s", m_name, size / 1024, type != m_type ? " in CDRAM" : "");
-    return true;
 }
 
 void* GpuHeap::allocate(uint32_t size, uint32_t alignment)
@@ -372,6 +461,7 @@ void* GpuHeap::allocate(uint32_t size, uint32_t alignment)
                     c->holes[start + size] = holeEnd - (start + size);
                 void* p = c->base + start;
                 m_used[p] = std::make_pair(c, size);
+                m_usedBytes.fetch_add(size, std::memory_order_relaxed);
                 return p;
             }
         }
@@ -390,6 +480,7 @@ void GpuHeap::free(void* pointer)
     uint32_t start = uint32_t(static_cast<uint8_t*>(pointer) - c->base);
     uint32_t size = it->second.second;
     m_used.erase(it);
+    m_usedBytes.fetch_sub(size, std::memory_order_relaxed);
     auto next = c->holes.lower_bound(start);
     if (next != c->holes.end() && next->first == start + size)
     {
@@ -418,15 +509,33 @@ bool FrameRenderer::init(SceGxmContext* context, SceGxmShaderPatcher* patcher, v
     m_main.context = context;
     m_precomputed = Config::getBool("gxm_precomputed", true);
     logInfo("gxm: %s draws", m_precomputed ? "precomputed" : "immediate");
+    m_fast = Config::getBool("gxm_fast", true);
+    m_shadowFast = m_fast && Config::getBool("shadow_gxm", false);
     m_trilinear = Config::getBool("trilinear", true);
     m_drawSort = std::min(2, std::max(0, Config::getInt("draw_sort", 1)));
     logInfo("gxm: alpha-tested draws %s (draw_sort=%d)", m_drawSort == 2 ? "after opaque draws, opaque draws first"
             : m_drawSort ? "after opaque draws" : "in game order", m_drawSort);
     m_tiledTargets = Config::getBool("tiled_targets", true);
-    m_textureHeap = new GpuHeap("gxm_textures", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, 16 * 1024 * 1024,
+    m_cubeLayout = Config::getBool("cube_layout", true);
+    if (!m_cubeLayout)
+        logInfo("gxm: cube faces packed (cube_layout=0)");
+    m_textureHeap = new GpuHeap("gxm_textures", { SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW }, 16 * 1024 * 1024,
                                 SCE_GXM_MEMORY_ATTRIB_RW);
-    m_bufferHeap = new GpuHeap("gxm_buffers", SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, 8 * 1024 * 1024,
-                               SCE_GXM_MEMORY_ATTRIB_READ);
+    m_bufferHeap = new GpuHeap("gxm_buffers", { SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW,
+                                                SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW,
+                                                SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW },
+                               8 * 1024 * 1024, SCE_GXM_MEMORY_ATTRIB_READ);
+    // gxm_texture_reserve / gxm_buffer_reserve (MB): the heaps take their blocks now instead of growing while a
+    // track loads.
+    const int textureReserve = std::min(std::max(Config::getInt("gxm_texture_reserve", 64), 0), 96);
+    const int bufferReserve = std::min(std::max(Config::getInt("gxm_buffer_reserve", 16), 0), 64);
+    if (textureReserve)
+        m_textureHeap->reserve(uint32_t(textureReserve) * 1024 * 1024);
+    if (bufferReserve)
+        m_bufferHeap->reserve(uint32_t(bufferReserve) * 1024 * 1024);
+    if (textureReserve || bufferReserve)
+        logInfo("gxm: heaps reserved at start: textures %u KB, buffers %u KB", m_textureHeap->held() / 1024,
+                m_bufferHeap->held() / 1024);
 
     // Programs.
     auto registerProgram = [this](const char* name, SceGxmShaderPatcherId* id) -> const SceGxmProgram* {
@@ -449,7 +558,22 @@ bool FrameRenderer::init(SceGxmContext* context, SceGxmShaderPatcher* patcher, v
         p.program = registerProgram(!branchless && binary(name) ? name : info.name, &p.id);
         for (uint8_t i = 0; i < info.fieldCount; ++i)
             p.fields.push_back(sceGxmProgramFindParameterByName(p.program, info.fields[i].name));
+        if (info.roles)
+        {
+            // GPU transform programs: the block in uniform buffer 2, the view block at the start of buffer 1.
+            for (const SceGxmProgramParameter* field : p.fields)
+            {
+                if (field && sceGxmProgramParameterGetContainerIndex(field) != render::BlockBuffer)
+                    fatal("shader %s: constant block not in uniform buffer %u", info.name, render::BlockBuffer);
+            }
+            const SceGxmProgramParameter* view = sceGxmProgramFindParameterByName(p.program, "uV");
+            if (view && (sceGxmProgramParameterGetContainerIndex(view) != render::ViewBuffer
+                         || sceGxmProgramParameterGetResourceIndex(view) != 0))
+                fatal("shader %s: view block not at the start of uniform buffer %u", info.name, render::ViewBuffer);
+        }
         p.uniformBytes = uniformBytes(p.program, info.fields, p.fields);
+        if (m_fast)
+            p.layout = uniformLayout(info.fields, info.fieldCount, p.fields, p.uniformBytes);
     }
     for (int f = 0; f < render::FpCount; ++f)
     {
@@ -472,6 +596,8 @@ bool FrameRenderer::init(SceGxmContext* context, SceGxmShaderPatcher* patcher, v
             for (uint8_t i = 0; i < info.fieldCount; ++i)
                 p.fields.push_back(sceGxmProgramFindParameterByName(p.program, info.fields[i].name));
             p.uniformBytes = uniformBytes(p.program, info.fields, p.fields);
+            if (m_fast)
+                p.layout = uniformLayout(info.fields, info.fieldCount, p.fields, p.uniformBytes);
             for (uint8_t s = 0; s < info.samplers; ++s)
             {
                 char sampler[8] = "uTex0";
@@ -480,6 +606,23 @@ bool FrameRenderer::init(SceGxmContext* context, SceGxmShaderPatcher* patcher, v
                 p.units[s] = parameter ? sceGxmProgramParameterGetResourceIndex(parameter) : NoUnit;
             }
         }
+    }
+    if (m_fast)
+    {
+        uint32_t direct = 0, total = 0;
+        for (const VertexProgram& p : m_vertexPrograms)
+        {
+            direct += p.layout.direct ? 1 : 0;
+            ++total;
+        }
+        for (const auto& variants : m_fragmentPrograms)
+            for (const FragmentProgram& p : variants)
+            {
+                direct += p.owned && p.layout.direct ? 1 : 0;
+                total += p.owned ? 1 : 0;
+            }
+        logInfo("gxm: fast draws (gxm_fast=1%s): %u of %u programs copy their constants directly",
+                m_shadowFast ? ", shadow_gxm=1" : "", direct, total);
     }
 
     // 0..65535 for draws without indices.
@@ -613,6 +756,8 @@ render::Frame* FrameRenderer::beginFrame(uint32_t width, uint32_t height)
     f.vertices = static_cast<uint8_t*>(s.vertices);
     f.vertexBytes = 0;
     f.vertexCapacity = SlotVertexBytes;
+    f.viewCount = 0;
+    f.capture[0] = 0;
     f.resolve = nullptr;
     f.commands = nullptr;
     f.commandCount = 0;
@@ -715,6 +860,17 @@ void FrameRenderer::release(render::BufferStorage* buffer)
 {
     if (buffer)
         m_pending.push_back(Pending{ 2, buffer, m_lastIndex + 1 });
+}
+
+MemoryCounts FrameRenderer::memoryCounts() const
+{
+    MemoryCounts counts;
+    blockCounts(&counts);
+    counts.textureUsed = m_textureHeap ? m_textureHeap->used() : 0;
+    counts.textureHeld = m_textureHeap ? m_textureHeap->held() : 0;
+    counts.bufferUsed = m_bufferHeap ? m_bufferHeap->used() : 0;
+    counts.bufferHeld = m_bufferHeap ? m_bufferHeap->held() : 0;
+    return counts;
 }
 
 // ---- Resources (game thread) ---------------------------------------------------------------------------------------
@@ -840,6 +996,11 @@ render::TextureStorage* FrameRenderer::createTexture(const render::TextureDesc& 
     t->stride = 0;
     t->faceStride = texture::faceStride(desc.format, desc.width, desc.height, desc.levels);
     t->bytes = texture::totalBytes(desc.format, desc.width, desc.height, desc.levels, desc.cube);
+    if (desc.cube && m_cubeLayout)
+    {
+        t->faceStride = texture::gpuCubeFaceStride(desc.format, desc.width, desc.height);
+        t->bytes = 6 * t->faceStride;
+    }
     t->data = m_textureHeap->allocate(t->bytes, 256);
     if (!t->data)
     {
@@ -1091,6 +1252,8 @@ SceGxmRenderTarget* FrameRenderer::renderTarget(uint32_t width, uint32_t height)
     if (result < 0)
         fatal("sceGxmCreateRenderTarget(%ux%u) failed: 0x%08x", width, height, result);
     m_targets[key] = target;
+    if (m_timeDraws)
+        ++m_drawTimes.targetsCreated;
     return target;
 }
 
@@ -1136,7 +1299,10 @@ const FrameRenderer::VertexEntry* FrameRenderer::vertexProgram(uint8_t program, 
     }
     SceGxmVertexStream stream = { layout.stride, SCE_GXM_INDEX_SOURCE_INDEX_16BIT };
     SceGxmVertexProgram* result = nullptr;
+    const uint32_t start = m_timeDraws ? perf::now() : 0;
     const int error = sceGxmShaderPatcherCreateVertexProgram(m_patcher, p.id, attributes, count, &stream, 1, &result);
+    if (m_timeDraws)
+        programCreated(perf::now() - start);
     if (error < 0)
         fatal("gxm: vertex program %s for layout %u: 0x%08x", render::vertexProgram(render::VertexProgram(program)).name,
               layoutId, error);
@@ -1190,11 +1356,14 @@ const FrameRenderer::FragmentEntry* FrameRenderer::fragmentProgram(const render:
     const bool plain = !blend && mask == 0xf;
     const SceGxmProgram* vertex = m_vertexPrograms[state.vertexProgram < render::VpCount ? state.vertexProgram : 0].program;
     SceGxmFragmentProgram* result = nullptr;
+    const uint32_t start = m_timeDraws ? perf::now() : 0;
     const int error = sceGxmShaderPatcherCreateFragmentProgram(m_patcher, p.id,
                                                                half ? SCE_GXM_OUTPUT_REGISTER_FORMAT_HALF4
                                                                     : SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
                                                                SCE_GXM_MULTISAMPLE_NONE, plain ? nullptr : &info,
                                                                vertex, &result);
+    if (m_timeDraws)
+        programCreated(perf::now() - start);
     if (error < 0)
         fatal("gxm: fragment program %u (vertex %u): 0x%08x", state.fragmentProgram, state.vertexProgram, error);
     FragmentEntry& entry = m_fragmentCache[key];
@@ -1202,6 +1371,13 @@ const FrameRenderer::FragmentEntry* FrameRenderer::fragmentProgram(const render:
     entry.stateSize = sceGxmGetPrecomputedFragmentStateSize(result);
     entry.uniformBytes = p.uniformBytes;
     return &entry;
+}
+
+void FrameRenderer::programCreated(uint32_t microseconds)
+{
+    ++m_drawTimes.programsCreated;
+    m_drawTimes.programUs += microseconds;
+    m_drawTimes.programMaxUs = std::max(m_drawTimes.programMaxUs, microseconds);
 }
 
 bool FrameRenderer::finished(void* self, uint32_t frameIndex)
@@ -1247,6 +1423,18 @@ void FrameRenderer::preparePrograms(const render::Frame& frame)
     }
 }
 
+void FrameRenderer::prepareViews(const render::Frame& frame)
+{
+    m_viewBuffers.resize(frame.viewCount);
+    for (uint32_t i = 0; i < frame.viewCount; ++i)
+    {
+        void* block = m_main.data.allocate(render::ViewRegisters * 16, 16);
+        if (block)
+            memcpy(block, frame.constants + frame.views[i], render::ViewRegisters * 16);
+        m_viewBuffers[i] = block;
+    }
+}
+
 void FrameRenderer::upload(void* buffer, const render::UniformField* fields, uint8_t count,
                            const std::vector<const SceGxmProgramParameter*>& parameters, const float* constants)
 {
@@ -1255,6 +1443,141 @@ void FrameRenderer::upload(void* buffer, const render::UniformField* fields, uin
         if (parameters[i])
             sceGxmSetUniformDataF(buffer, parameters[i], 0, fields[i].count, constants + fields[i].offset);
     }
+}
+
+FrameRenderer::UniformLayout FrameRenderer::uniformLayout(const render::UniformField* fields, uint8_t count,
+                                                          const std::vector<const SceGxmProgramParameter*>& parameters,
+                                                          uint32_t bytes)
+{
+    UniformLayout layout;
+    std::vector<float> probe(bytes / 4), pattern;
+    for (uint8_t i = 0; i < count && i < parameters.size(); ++i)
+    {
+        const SceGxmProgramParameter* parameter = parameters[i];
+        if (!parameter)
+            continue;
+        if (sceGxmProgramParameterGetType(parameter) != SCE_GXM_PARAMETER_TYPE_F32)
+            return UniformLayout();
+        const uint32_t at = sceGxmProgramParameterGetResourceIndex(parameter);
+        const uint32_t n = fields[i].count;
+        if (at + n > probe.size())
+            return UniformLayout();
+        // Distinct values through the library: they must land as they are at the parameter's index, nothing else.
+        std::fill(probe.begin(), probe.end(), 0.0f);
+        pattern.resize(n);
+        for (uint32_t k = 0; k < n; ++k)
+            pattern[k] = float(k + 1);
+        sceGxmSetUniformDataF(probe.data(), parameter, 0, n, pattern.data());
+        for (uint32_t k = 0; k < probe.size(); ++k)
+        {
+            const float expected = k >= at && k < at + n ? pattern[k - at] : 0.0f;
+            if (memcmp(&probe[k], &expected, 4) != 0)
+                return UniformLayout();
+        }
+        layout.copies.push_back(UniformCopy{ uint16_t(at), fields[i].offset, uint16_t(n) });
+    }
+    std::sort(layout.copies.begin(), layout.copies.end(),
+              [](const UniformCopy& a, const UniformCopy& b) { return a.to < b.to; });
+    std::vector<UniformCopy> merged;
+    for (const UniformCopy& c : layout.copies)
+    {
+        if (!merged.empty() && c.to < merged.back().to + merged.back().count)
+            return UniformLayout();     // overlapping fields keep the library's order
+        if (!merged.empty() && merged.back().to + merged.back().count == c.to
+            && merged.back().from + merged.back().count == c.from)
+            merged.back().count = uint16_t(merged.back().count + c.count);
+        else
+            merged.push_back(c);
+    }
+    layout.copies = merged;
+    layout.direct = true;
+    return layout;
+}
+
+void FrameRenderer::uploadBlock(Recorder& r, void* buffer, uint32_t bytes, const UniformLayout& layout,
+                                const render::UniformField* fields, uint8_t count,
+                                const std::vector<const SceGxmProgramParameter*>& parameters, const float* constants)
+{
+    if (!layout.direct)
+    {
+        upload(buffer, fields, count, parameters, constants);
+        return;
+    }
+    float* out = static_cast<float*>(buffer);
+    for (const UniformCopy& c : layout.copies)
+        memcpy(out + c.to, constants + c.from, 4 * c.count);
+    if (m_shadowFast)
+    {
+        // The library's writes and the copies, each into a cleared buffer.
+        std::vector<float> library(bytes / 4, 0.0f), copied(bytes / 4, 0.0f);
+        upload(library.data(), fields, count, parameters, constants);
+        for (const UniformCopy& c : layout.copies)
+            memcpy(copied.data() + c.to, constants + c.from, 4 * c.count);
+        ++r.stats.blocks;
+        if (memcmp(library.data(), copied.data(), library.size() * 4) != 0)
+            ++r.stats.blocksDiffer;
+    }
+}
+
+SceGxmTexture FrameRenderer::cachedTexture(Recorder& r, const render::DrawState& s, uint32_t i)
+{
+    const render::TextureStorage* t = s.textures[i];
+    const render::Sampler& sm = s.samplers[i];
+    const uint32_t key = (uint32_t(uintptr_t(t)) >> 4)
+                       ^ (uint32_t(sm.addressU) | uint32_t(sm.addressV) << 2 | uint32_t(sm.filter) << 4
+                          | uint32_t(sm.mip) << 6 | uint32_t(uint8_t(sm.lodBias)) << 8 | uint32_t(sm.level) << 16);
+    CachedTexture& e = r.textures[((key * 2654435761u) >> 25) & (TextureCacheSize - 1)];
+    if (e.valid && e.texture == t && memcmp(&e.sampler, &sm, sizeof(sm)) == 0)
+    {
+        ++r.stats.textureHits;
+        if (m_shadowFast)
+        {
+            const SceGxmTexture fresh = samplerTexture(s, i);
+            ++r.stats.textures;
+            if (memcmp(&fresh, &e.gxm, sizeof(fresh)) != 0)
+                ++r.stats.texturesDiffer;
+        }
+        return e.gxm;
+    }
+    ++r.stats.textureMisses;
+    e.texture = t;
+    e.sampler = sm;
+    e.valid = true;
+    e.gxm = samplerTexture(s, i);
+    return e.gxm;
+}
+
+// A recorder starts a frame: descriptors of textures that may since have been freed are dropped.
+void FrameRenderer::beginRecording(Recorder& r)
+{
+    for (CachedTexture& e : r.textures)
+        e.valid = false;
+}
+
+void FrameRenderer::logFastStats()
+{
+    FastStats sum;
+    auto add = [&sum](const FastStats& s) {
+        sum.vertexBuilt += s.vertexBuilt;
+        sum.vertexKept += s.vertexKept;
+        sum.fragmentBuilt += s.fragmentBuilt;
+        sum.fragmentKept += s.fragmentKept;
+        sum.textureHits += s.textureHits;
+        sum.textureMisses += s.textureMisses;
+        sum.blocks += s.blocks;
+        sum.blocksDiffer += s.blocksDiffer;
+        sum.textures += s.textures;
+        sum.texturesDiffer += s.texturesDiffer;
+    };
+    add(m_main.stats);
+    for (const Worker* w : m_workers)
+        add(w->recorder.stats);
+    auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+    logInfo("shadow_gxm: %llu uniform blocks compared, %llu differ; %llu texture descriptors compared, %llu differ | "
+            "vertex states %llu built, %llu kept; fragment states %llu built, %llu kept; descriptors %llu cached, "
+            "%llu made", u(sum.blocks), u(sum.blocksDiffer), u(sum.textures), u(sum.texturesDiffer),
+            u(sum.vertexBuilt), u(sum.vertexKept), u(sum.fragmentBuilt), u(sum.fragmentKept), u(sum.textureHits),
+            u(sum.textureMisses));
 }
 
 // Texture of sampler i of a draw with the sampler's modes; black without a texture.
@@ -1354,13 +1677,26 @@ void FrameRenderer::draw(Recorder& r, const render::Frame& frame, uint32_t index
     }
     const render::VertexProgramInfo& vinfo = render::vertexProgram(render::VertexProgram(s.vertexProgram));
     const render::FragmentProgramInfo& finfo = render::fragmentProgram(render::FragmentProgram(s.fragmentProgram));
+    const void* view = viewBuffer(d, vinfo);
+    if (vinfo.roles && !view)
+        return;
     if ((programs || d.vertexConstants != c.vertexConstants) && vinfo.fieldCount && d.vertexConstants != render::NoConstants)
     {
+        const VertexProgram& vp = m_vertexPrograms[s.vertexProgram];
         void* buffer = nullptr;
-        sceGxmReserveVertexDefaultUniformBuffer(context, &buffer);
-        upload(buffer, vinfo.fields, vinfo.fieldCount, m_vertexPrograms[s.vertexProgram].fields,
-               frame.constants + d.vertexConstants);
+        if (vinfo.roles)
+            buffer = r.data.allocate(vp.uniformBytes, 16);
+        else
+            sceGxmReserveVertexDefaultUniformBuffer(context, &buffer);
+        if (!buffer)
+            return;
+        upload(buffer, vinfo.fields, vinfo.fieldCount, vp.fields, frame.constants + d.vertexConstants);
+        if (vinfo.roles)
+            sceGxmSetVertexUniformBuffer(context, render::BlockBuffer, buffer);
     }
+    if (view && (programs || view != c.view))
+        sceGxmSetVertexUniformBuffer(context, render::ViewBuffer, view);
+    c.view = view;
     if ((programs || d.fragmentConstants != c.fragmentConstants) && finfo.fieldCount
         && d.fragmentConstants != render::NoConstants)
     {
@@ -1412,32 +1748,66 @@ void FrameRenderer::drawPrecomputed(Recorder& r, const render::Frame& frame, uin
     const render::VertexProgramInfo& vinfo = render::vertexProgram(render::VertexProgram(s.vertexProgram));
     const render::FragmentProgramInfo& finfo = render::fragmentProgram(render::FragmentProgram(s.fragmentProgram));
     int error = 0;
+    const bool fast = m_fast;
+    // gxm_fast: a block equal to the one the context holds, though at another offset, keeps its state.
+    auto sameBlock = [&frame](uint32_t a, uint32_t b, uint32_t floats) {
+        return a != render::NoConstants && b != render::NoConstants
+            && memcmp(frame.constants + a, frame.constants + b, 4 * floats) == 0;
+    };
 
-    if (programs || d.vertexConstants != c.vertexConstants)
+    const void* view = viewBuffer(d, vinfo);
+    if (vinfo.roles && !view)
+        return;
+    bool vertexState = programs || d.vertexConstants != c.vertexConstants || view != c.view;
+    if (fast && vertexState && !programs && view == c.view
+        && sameBlock(d.vertexConstants, c.vertexConstants, vinfo.constantFloats))
     {
+        vertexState = false;
+        ++r.stats.vertexKept;
+    }
+    if (vertexState)
+    {
+        if (fast)
+            ++r.stats.vertexBuilt;
         auto* state = static_cast<SceGxmPrecomputedVertexState*>(r.words.allocate(sizeof(SceGxmPrecomputedVertexState)));
         void* memory = pr.vertex->stateSize ? pool.allocate(pr.vertex->stateSize, 16) : nullptr;
         error = sceGxmPrecomputedVertexStateInit(state, pr.vertex->program, memory);
         if (!error && pr.vertex->uniformBytes)
         {
             void* buffer = pool.allocate(pr.vertex->uniformBytes, 16);
-            if (vinfo.fieldCount && d.vertexConstants != render::NoConstants)
-                upload(buffer, vinfo.fields, vinfo.fieldCount, m_vertexPrograms[s.vertexProgram].fields,
-                       frame.constants + d.vertexConstants);
+            const VertexProgram& vp = m_vertexPrograms[s.vertexProgram];
+            if (vinfo.fieldCount && d.vertexConstants != render::NoConstants && fast)
+                uploadBlock(r, buffer, pr.vertex->uniformBytes, vp.layout, vinfo.fields, vinfo.fieldCount, vp.fields,
+                            frame.constants + d.vertexConstants);
+            else if (vinfo.fieldCount && d.vertexConstants != render::NoConstants)
+                upload(buffer, vinfo.fields, vinfo.fieldCount, vp.fields, frame.constants + d.vertexConstants);
             else
                 memset(buffer, 0, pr.vertex->uniformBytes);
-            sceGxmPrecomputedVertexStateSetDefaultUniformBuffer(state, buffer);
+            if (vinfo.roles)
+                error = sceGxmPrecomputedVertexStateSetUniformBuffer(state, render::BlockBuffer, buffer);
+            else
+                sceGxmPrecomputedVertexStateSetDefaultUniformBuffer(state, buffer);
         }
+        if (!error && view)
+            error = sceGxmPrecomputedVertexStateSetUniformBuffer(state, render::ViewBuffer, view);
         if (!error)
             sceGxmSetPrecomputedVertexState(context, state);
     }
 
     bool textures = programs || d.fragmentConstants != c.fragmentConstants;
+    const bool equalBlock = fast && textures && !programs
+                         && sameBlock(d.fragmentConstants, c.fragmentConstants, finfo.constantFloats);
+    if (equalBlock)
+        textures = false;
     for (uint8_t i = 0; i < finfo.samplers && !textures; ++i)
         textures = s.textures[i] != c.last.textures[i]
                 || memcmp(&s.samplers[i], &c.last.samplers[i], sizeof(render::Sampler)) != 0;
+    if (equalBlock && !textures)
+        ++r.stats.fragmentKept;
     if (!error && textures)
     {
+        if (fast)
+            ++r.stats.fragmentBuilt;
         const FragmentProgram& fp = m_fragmentPrograms[s.fragmentProgram][variant(s)];
         auto* state = static_cast<SceGxmPrecomputedFragmentState*>(r.words.allocate(sizeof(SceGxmPrecomputedFragmentState)));
         void* memory = pr.fragment->stateSize ? pool.allocate(pr.fragment->stateSize, 16) : nullptr;
@@ -1446,13 +1816,16 @@ void FrameRenderer::drawPrecomputed(Recorder& r, const render::Frame& frame, uin
         {
             if (fp.units[i] == NoUnit)
                 continue;
-            const SceGxmTexture texture = samplerTexture(s, i);
+            const SceGxmTexture texture = fast ? cachedTexture(r, s, i) : samplerTexture(s, i);
             error = sceGxmPrecomputedFragmentStateSetTexture(state, fp.units[i], &texture);
         }
         if (!error && pr.fragment->uniformBytes)
         {
             void* buffer = pool.allocate(pr.fragment->uniformBytes, 16);
-            if (finfo.fieldCount && d.fragmentConstants != render::NoConstants)
+            if (finfo.fieldCount && d.fragmentConstants != render::NoConstants && fast)
+                uploadBlock(r, buffer, pr.fragment->uniformBytes, fp.layout, finfo.fields, finfo.fieldCount, fp.fields,
+                            frame.constants + d.fragmentConstants);
+            else if (finfo.fieldCount && d.fragmentConstants != render::NoConstants)
                 upload(buffer, finfo.fields, finfo.fieldCount, fp.fields, frame.constants + d.fragmentConstants);
             else
                 memset(buffer, 0, pr.fragment->uniformBytes);
@@ -1483,6 +1856,7 @@ void FrameRenderer::drawPrecomputed(Recorder& r, const render::Frame& frame, uin
     }
     c.vertexConstants = d.vertexConstants;
     c.fragmentConstants = d.fragmentConstants;
+    c.view = view;
     setFixedState(c, context, frame, d, first);
     c.last = s;
     c.valid = true;
@@ -1765,10 +2139,18 @@ void FrameRenderer::drawFrame(const render::Frame& frame, const SceGxmColorSurfa
                               bool stretchDirect)
 {
     Slot& slot = m_slots[frame.index % Slots];
+    if (m_timeDraws)
+        m_drawTimes = DrawTimes{};
     planFrame(frame, stretchDirect);
+    if (m_timeDraws)
+        m_drawTimes.planned = perf::now();
     preparePrograms(frame);
+    if (m_timeDraws)
+        m_drawTimes.programs = perf::now();
     m_main.data.begin(frame.index, &finished, this);
+    prepareViews(frame);
     m_main.words.reset();
+    beginRecording(m_main);
     const bool lastWritesDone = !presentScene(frame);
 
     // Where each scene draws, and its draws in order: the colour clears carried to it first.
@@ -1843,7 +2225,14 @@ void FrameRenderer::drawFrame(const render::Frame& frame, const SceGxmColorSurfa
             s = SortStats();
         }
     }
+    if (m_timeDraws)
+        m_drawTimes.sorted = perf::now();
     const bool lists = recordLists(frame);
+    perf::frameMoment(frame.index, perf::MomentRecorded);
+    if (m_timeDraws)
+        m_drawTimes.recorded = perf::now();
+    if (m_shadowFast && ++m_fastFrames % 600 == 0)
+        logFastStats();
 
     for (uint32_t i = 0; i < frame.sceneCount; ++i)
     {
@@ -1904,6 +2293,8 @@ void FrameRenderer::drawFrame(const render::Frame& frame, const SceGxmColorSurfa
     // The present pass draws with the context's own state again.
     sceGxmSetPrecomputedVertexState(m_context, nullptr);
     sceGxmSetPrecomputedFragmentState(m_context, nullptr);
+    if (m_timeDraws)
+        m_drawTimes.scenes = perf::now();
 }
 
 // ---- Command lists -------------------------------------------------------------------------------------------------
@@ -1913,9 +2304,12 @@ namespace
 
 const uint32_t ListMinimumDraws = 96;   // smaller frames are drawn on the immediate context
 const uint32_t JobMinimumDraws = 32;    // smallest range a list records
+static_assert(SlotDraws / JobMinimumDraws + SlotScenes <= 0xffff, "range indices fit the claim word");
+static_assert(std::atomic<uint64_t>::is_always_lock_free, "the claim word takes no lock");
 const uint32_t WorkerHostMem = 16 * 1024;
 // Above guest threads, like the job workers: a helper preempted inside a range would hold up the render thread.
 const int ListWorkerPriority = Thread::PriorityHigh + 16;
+const int LowestUserPriority = 191;
 
 }
 
@@ -1982,7 +2376,7 @@ void FrameRenderer::initLists()
     }
     // The render thread records too and takes whatever the helpers have not claimed.
     std::vector<int> cores;
-    if (cores::hasCore3())
+    if (cores::core3For(cores::UseGxm))
         cores.push_back(3);
     if (Config::getBool("gxm_core2", true))
         cores.push_back(2);
@@ -2001,32 +2395,45 @@ void FrameRenderer::initLists()
         logError("gxm: command lists off: no deferred context");
         return;
     }
-    m_jobLock = new Mutex("gxm_jobs", false);
-    m_jobsDone = new CondVar("gxm_jobs_done", *m_jobLock);
+    m_jobsDone = new Semaphore("gxm_jobs_done", 0);
     m_wake = new Semaphore("gxm_wake", 0);
+    int core2Priority = Config::getInt("gxm_list_priority", ListWorkerPriority);
+    if (core2Priority < Thread::PriorityHigh || core2Priority > LowestUserPriority)
+    {
+        logError("gxm: gxm_list_priority %d is outside %d-%d, using %d", core2Priority, int(Thread::PriorityHigh),
+                 LowestUserPriority, ListWorkerPriority);
+        core2Priority = ListWorkerPriority;
+    }
     static const char* const names[] = { "gxm_list_core3", "gxm_list_core2" };
     for (size_t i = 1; i < m_workers.size(); ++i)
     {
         Worker* w = m_workers[i];
         const int core = cores[i - 1];
-        w->thread = new Thread(core == 3 ? names[0] : names[1], &workerEntry, w, ListWorkerPriority,
-                               64 * 1024, Thread::Cpu0 << core);
+        const int priority = core == 2 ? core2Priority : ListWorkerPriority;
+        if (priority > ListWorkerPriority)
+            w->priority = priority;
+        w->perfName = core == 3 ? "list3" : "list2";
+        w->thread = new Thread(core == 3 ? names[0] : names[1], &workerEntry, w, priority, 64 * 1024,
+                               Thread::Cpu0 << core);
         w->thread->start();
     }
-    char where[32] = "render core";
+    char where[128] = "render core";
     for (size_t i = 1; i < m_workers.size(); ++i)
+    {
         snprintf(where + strlen(where), sizeof(where) - strlen(where), ", core %d", cores[i - 1]);
+        if (m_workers[i]->priority)
+            snprintf(where + strlen(where), sizeof(where) - strlen(where),
+                     " (priority %d, %d while the render thread waits for it)", m_workers[i]->priority,
+                     ListWorkerPriority);
+    }
     logInfo("gxm: command lists recorded by %u thread(s): %s", uint32_t(m_workers.size()), where);
 }
 
 void FrameRenderer::shutdownLists()
 {
-    if (m_jobLock)
+    if (m_wake)
     {
-        {
-            LockGuard guard(*m_jobLock);
-            m_stop = true;
-        }
+        m_stop.store(true, std::memory_order_seq_cst);
         m_wake->post(int(m_workers.size()));
     }
     for (Worker* w : m_workers)
@@ -2043,10 +2450,8 @@ void FrameRenderer::shutdownLists()
     }
     m_workers.clear();
     delete m_jobsDone;
-    delete m_jobLock;
     delete m_wake;
     m_jobsDone = nullptr;
-    m_jobLock = nullptr;
     m_wake = nullptr;
 }
 
@@ -2054,33 +2459,40 @@ int FrameRenderer::workerEntry(void* worker)
 {
     Worker& w = *static_cast<Worker*>(worker);
     FrameRenderer& r = *w.owner;
+    if (perf::enabled())
+        perf::trackThread(w.perfName);
     while (true)
     {
         r.m_wake->wait();
-        {
-            LockGuard guard(*r.m_jobLock);
-            if (r.m_stop)
-                break;
-        }
+        if (r.m_stop.load(std::memory_order_seq_cst))
+            break;
         r.runJobs(w);
     }
     return 0;
 }
 
-// Claims jobs until none is left. A worker woken late finds the current frame's jobs, or none.
+// Claims jobs until none is left. A worker woken late finds the current frame's jobs, or none. No lock is held, so
+// a worker preempted anywhere here delays only the ranges it claimed.
 void FrameRenderer::runJobs(Worker& w)
 {
+    w.active.store(true, std::memory_order_seq_cst);
     while (true)
     {
-        const render::Frame* frame;
-        uint32_t index;
+        uint64_t claim = m_claim.load(std::memory_order_seq_cst);
+        uint32_t index, count;
+        do
         {
-            LockGuard guard(*m_jobLock);
-            if (m_stop || m_nextJob >= m_jobs.size())
+            index = uint32_t(claim >> 16) & 0xffff;
+            count = uint32_t(claim) & 0xffff;
+            if (index >= count || m_stop.load(std::memory_order_relaxed))
+            {
+                w.active.store(false, std::memory_order_seq_cst);
                 return;
-            index = m_nextJob++;
-            frame = m_jobFrame;
+            }
         }
+        while (!m_claim.compare_exchange_weak(claim, claim + 0x10000, std::memory_order_seq_cst));
+        // The render thread changes the frame and the jobs only once every claimed range is done.
+        const render::Frame* frame = m_jobFrame;
         if (w.frame != frame->index)
         {
             w.frame = frame->index;
@@ -2089,13 +2501,52 @@ void FrameRenderer::runJobs(Worker& w)
             w.vertex.begin(frame->index, &finished, this);
             w.fragment.begin(frame->index, &finished, this);
             w.recorder.words.reset();
+            beginRecording(w.recorder);
         }
-        const bool ok = recordJob(w, *frame, m_jobs[index]);
-        LockGuard guard(*m_jobLock);
-        m_jobs[index].ok = ok;
-        if (++m_doneJobs == m_jobs.size())
-            m_jobsDone->signal();
+        m_jobs[index].ok = recordJob(w, *frame, m_jobs[index]);
+        w.ranges.fetch_add(1, std::memory_order_relaxed);
+        if (m_doneJobs.fetch_add(1, std::memory_order_seq_cst) + 1 == count
+            && m_waiting.exchange(0, std::memory_order_seq_cst) == 1)
+            m_jobsDone->post();
     }
+}
+
+// Render thread, after its own ranges: waits until the count ranges of the frame are done. A lowered helper still in
+// its claim loop runs at ListWorkerPriority until then.
+perf::ListWait FrameRenderer::waitJobs(uint32_t count)
+{
+    if (m_doneJobs.load(std::memory_order_seq_cst) >= count)
+        return perf::ListNoWait;
+    perf::ListWait wait = perf::ListWaited;
+    for (Worker* w : m_workers)
+    {
+        if (w->priority && w->active.load(std::memory_order_seq_cst))
+        {
+            w->raised = w->thread->setPriority(ListWorkerPriority);
+            wait = perf::ListRaised;
+        }
+    }
+    while (m_doneJobs.load(std::memory_order_seq_cst) < count)
+    {
+        m_waiting.store(1, std::memory_order_seq_cst);
+        if (m_doneJobs.load(std::memory_order_seq_cst) >= count)
+        {
+            // A worker that took the flag posts once; that post is taken here.
+            if (m_waiting.exchange(0, std::memory_order_seq_cst) == 0)
+                m_jobsDone->wait();
+            break;
+        }
+        m_jobsDone->wait();
+    }
+    for (Worker* w : m_workers)
+    {
+        if (w->raised)
+        {
+            w->thread->setPriority(w->priority);
+            w->raised = false;
+        }
+    }
+    return wait;
 }
 
 bool FrameRenderer::recordJob(Worker& w, const render::Frame& frame, const Job& job)
@@ -2133,34 +2584,42 @@ bool FrameRenderer::recordLists(const render::Frame& frame)
     if (m_workers.empty() || m_order.size() < ListMinimumDraws)
         return false;
     const uint32_t threads = uint32_t(m_workers.size());
+    m_jobs.clear();
+    for (uint32_t i = 0; i < frame.sceneCount; ++i)
     {
-        LockGuard guard(*m_jobLock);
-        m_jobs.clear();
-        for (uint32_t i = 0; i < frame.sceneCount; ++i)
+        ScenePlan& p = m_plan[i];
+        p.firstJob = uint32_t(m_jobs.size());
+        if (p.skipped || !p.orderCount)
+            continue;
+        // About two ranges per thread, so that a late helper leaves less to wait for.
+        const uint32_t size = std::max(JobMinimumDraws, (p.orderCount + 2 * threads - 1) / (2 * threads));
+        for (uint32_t begin = 0; begin < p.orderCount; begin += size)
         {
-            ScenePlan& p = m_plan[i];
-            p.firstJob = uint32_t(m_jobs.size());
-            if (p.skipped || !p.orderCount)
-                continue;
-            // About two ranges per thread, so that a late helper leaves less to wait for.
-            const uint32_t size = std::max(JobMinimumDraws, (p.orderCount + 2 * threads - 1) / (2 * threads));
-            for (uint32_t begin = 0; begin < p.orderCount; begin += size)
-            {
-                const uint32_t end = std::min(p.orderCount, begin + size);
-                m_jobs.push_back(Job{ i, p.firstOrder + begin, p.firstOrder + end, false, {} });
-            }
-            p.jobCount = uint32_t(m_jobs.size()) - p.firstJob;
+            const uint32_t end = std::min(p.orderCount, begin + size);
+            m_jobs.push_back(Job{ i, p.firstOrder + begin, p.firstOrder + end, false, {} });
         }
-        m_jobFrame = &frame;
-        m_nextJob = 0;
-        m_doneJobs = 0;
+        p.jobCount = uint32_t(m_jobs.size()) - p.firstJob;
     }
+    const uint32_t count = uint32_t(m_jobs.size());
+    m_jobFrame = &frame;
+    m_doneJobs.store(0, std::memory_order_seq_cst);
+    for (Worker* w : m_workers)
+        w->ranges.store(0, std::memory_order_relaxed);
+    // Publishing the claim word makes the ranges claimable.
+    m_claim.store(uint64_t(++m_generation) << 32 | count, std::memory_order_seq_cst);
     if (threads > 1)
         m_wake->post(int(threads - 1));
     runJobs(*m_workers[0]);
-    LockGuard guard(*m_jobLock);
-    while (m_doneJobs < m_jobs.size())
-        m_jobsDone->wait();
+    const uint32_t start = perf::enabled() ? perf::now() : 0;
+    const perf::ListWait wait = waitJobs(count);
+    if (perf::enabled())
+    {
+        uint32_t ranges[4] = {};
+        const int recorders = int(std::min<size_t>(m_workers.size(), 4));
+        for (int i = 0; i < recorders; ++i)
+            ranges[i] = m_workers[i]->ranges.load(std::memory_order_relaxed);
+        perf::commandLists(ranges, recorders, wait, perf::now() - start);
+    }
     return true;
 }
 
