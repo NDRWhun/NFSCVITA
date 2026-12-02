@@ -70,6 +70,8 @@ enum Count
 };
 
 extern bool g_on;
+// Passes are tagged: fx_profile or watchdog_crumbs (the hang watchdog's stall probe shows the pass).
+extern bool g_passTags;
 // The display thread's tags: layer, pass and shim (index + 1 into the shim names, 0: none).
 extern std::atomic<uint8_t> g_layer;
 extern std::atomic<uint8_t> g_pass;
@@ -121,14 +123,14 @@ private:
     uint8_t m_previous;
 };
 
-// Display thread: tags a pass for its lifetime when fx_profile is on.
+// Display thread: tags a pass for its lifetime when fx_profile or watchdog_crumbs is on.
 class PassScope
 {
 public:
     explicit PassScope(Pass pass)
         :   m_previous(0)
     {
-        if (__builtin_expect(g_on, 0))
+        if (__builtin_expect(g_passTags, 0))
         {
             m_previous = g_pass.load(std::memory_order_relaxed);
             g_pass.store(pass, std::memory_order_relaxed);
@@ -136,7 +138,7 @@ public:
     }
     ~PassScope()
     {
-        if (__builtin_expect(g_on, 0))
+        if (__builtin_expect(g_passTags, 0))
             g_pass.store(m_previous, std::memory_order_relaxed);
     }
 

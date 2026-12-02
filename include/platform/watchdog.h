@@ -34,6 +34,25 @@ bool screenShown();
 typedef void (*Reporter)();
 void setReporter(Reporter reporter);
 
+class Text;
+
+// watchdog_crumbs (default 0): true when on. The beat area is then 8192 bytes, and every beat 1 s or more without a
+// frame is written twice: first with the stall probe's lines (memory reads only: no kernel query of another thread,
+// no lock), then again with the thread queries added.
+bool crumbsOn();
+extern bool g_crumbs;
+// watchdog_crumbs: the last named step of the frame renderer (frame slot and GPU waits, texture and buffer creation)
+// with the thread's display call: a plain store, read by the stall probe.
+extern std::atomic<const char*> g_gxmStep;
+inline void gxmStep(const char* step)
+{
+    if (__builtin_expect(g_crumbs, 0))
+        g_gxmStep.store(step, std::memory_order_relaxed);
+}
+// Fills a stalled beat (watchdog thread): stalledBeat counts the beats without a frame, from 1.
+typedef void (*StallProbe)(Text& text, uint32_t sinceFrameMs, uint32_t stalledBeat);
+void setStallProbe(StallProbe probe);
+
 // Text in a fixed buffer, cut at its end. Formats like printf for c, s, d, i, u, x, X and p with the flags - and 0,
 // a width and the l and ll sizes, without the C library: no lock, no allocation.
 class Text

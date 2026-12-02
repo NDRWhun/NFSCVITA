@@ -1,5 +1,6 @@
 #include <platform/watchdog.h>
 #include <platform/config.h>
+#include <platform/hostheap.h>
 #include <platform/log.h>
 #include <platform/sync.h>
 #include <platform/time.h>
@@ -16,6 +17,8 @@ extern "C" int sceKernelGetCondInfo(SceUID condId, SceKernelCondInfo* info);
 namespace pf { namespace watchdog {
 
 std::atomic<uint32_t> g_frames{0};
+bool g_crumbs = false;
+std::atomic<const char*> g_gxmStep{"none"};
 
 namespace
 {
@@ -23,6 +26,9 @@ namespace
 const int MaxThreads = 64;
 std::atomic<int> s_threads[MaxThreads];
 std::atomic<Reporter> s_reporter{nullptr};
+std::atomic<StallProbe> s_stallProbe{nullptr};
+// Beats in a row without a frame (watchdog thread).
+uint32_t s_stalledBeats = 0;
 uint32_t s_limitMs = 5000;
 // CPU time is sampled twice this far apart to show which threads run.
 const uint32_t SampleMs = 500;
@@ -236,6 +242,8 @@ void heartbeat(uint32_t beat, uint32_t frames, uint32_t sinceFrameMs)
                     unsigned(thread), unsigned(age));
     else
         text.append(" no file call in progress");
+    if (const uint32_t failed = hostheap::failures())
+        text.append("; %u failed host heap allocation(s)", unsigned(failed));
     if (s_detail)
     {
         static uint32_t s_lastCalls = 0, s_lastWrites = 0, s_lastReads = 0;
@@ -252,6 +260,23 @@ void heartbeat(uint32_t beat, uint32_t frames, uint32_t sinceFrameMs)
         s_lastCalls = calls;
         s_lastWrites = writes;
         s_lastReads = reads;
+    }
+    // watchdog_crumbs: the probe's memory-only lines go out first, so a thread query that never returns still
+    // leaves them in the file.
+    s_stalledBeats = sinceFrameMs >= StallStatesMs && frames ? s_stalledBeats + 1 : 0;
+    StallProbe probe = s_stallProbe.load(std::memory_order_acquire);
+    if (probe && s_stalledBeats)
+    {
+        watchStep("heartbeat stall probe");
+        text.append("\nstall probe, beat %u without a frame:", unsigned(s_stalledBeats));
+        probe(text, sinceFrameMs, s_stalledBeats);
+        size_t length = text.length();
+        while (length < beatBytes - 1)
+            s_beat[length++] = ' ';
+        s_beat[beatBytes - 1] = '\n';
+        watchStep("heartbeat probe write to ur0");
+        sceIoPwrite(s_watchFile, s_beat, beatBytes, 0);
+        s_beat[text.length()] = 0;
     }
     watchStep("heartbeat thread queries");
     appendThreadCpu(text);
@@ -876,7 +901,8 @@ void start()
         return;
     s_limitMs = uint32_t(std::max(Config::getInt("watchdog_seconds", 5), 2)) * 1000;
     s_detail = Config::getBool("watchdog_detail", false);
-    s_beatBytes = s_detail ? MaxBeatBytes : 4096;
+    g_crumbs = Config::getBool("watchdog_crumbs", false);
+    s_beatBytes = s_detail || g_crumbs ? MaxBeatBytes : 4096;
     s_watchOffset = s_beatBytes;
     s_watchFile = sceIoOpen(WatchPath, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
     if (s_watchFile < 0)
@@ -924,6 +950,16 @@ void removeThread(int threadId)
 void setReporter(Reporter reporter)
 {
     s_reporter.store(reporter, std::memory_order_release);
+}
+
+bool crumbsOn()
+{
+    return g_crumbs;
+}
+
+void setStallProbe(StallProbe probe)
+{
+    s_stallProbe.store(probe, std::memory_order_release);
 }
 
 }}

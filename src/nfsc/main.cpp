@@ -17,6 +17,7 @@
 #include <platform/config.h>
 #include <platform/cores.h>
 #include <platform/gxm.h>
+#include <platform/hostheap.h>
 #include <platform/log.h>
 #include <platform/perf.h>
 #ifdef NFSC_PGO_GENERATE
@@ -123,6 +124,7 @@ int main(int, char**)
     x86::fpuSelfTest();
     pf::Config::load(dataPath("nfscvita.cfg").c_str());
     pf::logSetConsole(pf::Config::getBool("tty_log", false));
+    pf::hostheap::configure();
     pf::cores::init();
     pf::logSetAsync(pf::Config::getBool("log_async", false));
     pf::perf::init(pf::Config::getBool("perf_log", pf::Config::getBool("bench", false)));

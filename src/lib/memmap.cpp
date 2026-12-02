@@ -1,6 +1,7 @@
 #include <lib/heap.h>
 #include <lib/memmap.h>
 #include <lib/mutex.h>
+#include <platform/hostheap.h>
 #include <platform/log.h>
 #include <platform/watchdog.h>
 #include <nfsc_layout.h>
@@ -118,14 +119,16 @@ void MemMap::setUseLog(void (*log)())
 // Guest memory in use and its parts, the host heap and the free user memory.
 static void logUse(const char* what, x86::reg32 blocks, x86::reg32 size)
 {
-    const struct mallinfo host = mallinfo();
+    const pf::hostheap::Stats host = pf::hostheap::stats();
     SceKernelFreeMemorySizeInfo free;
     free.size = sizeof(free);
     sceKernelGetFreeMemorySize(&free);
+    // "host heap X used of Y": Y is what the heap took from its memblock so far, not its cap (printed after).
     pf::logInfo("guest memory %s %u MB of %u MB (block of %u bytes); guest heap %u KB used of %u KB; host heap %u KB "
-                "used of %u KB; free user %u KB", what, blocks / 256, s_simulatedMemory >> 20, size,
-                heap::used() / 1024, heap::held() / 1024, unsigned(host.uordblks) / 1024,
-                unsigned(host.arena) / 1024, free.size_user / 1024);
+                "used of %u KB; free user %u KB; host heap cap %u KB, room at the top %u KB, failed allocations %u",
+                what, blocks / 256, s_simulatedMemory >> 20, size, heap::used() / 1024, heap::held() / 1024,
+                unsigned(host.usedKb), unsigned(host.takenKb), free.size_user / 1024, unsigned(host.capKb),
+                unsigned(host.roomKb), unsigned(host.failures));
     if (s_useLog)
         s_useLog();
 }
@@ -136,12 +139,59 @@ void MemMap::logInUse()
     const x86::reg32 used = s_usedBlocks;
     s_lock->unlock();
     logUse("in use", used, 0);
+    pf::hostheap::logOwners();
 }
 
 void MemMap::watchInUse()
 {
     const x86::reg32 used = *static_cast<volatile x86::reg32*>(&s_usedBlocks);
     pf::watchdog::line("watchdog: guest memory in use %u MB of %u MB", used / 256, s_simulatedMemory >> 20);
+}
+
+// One word per page of the arena, from the last watchChanges call.
+static const x86::reg32 s_watchPages = s_arenaSize / 4096;
+static uint32_t s_watchWords[s_watchPages];
+
+void MemMap::watchChanges(pf::watchdog::Text& text, bool first)
+{
+    if (!g_guestBase)
+        return;
+    const int MaxRuns = 24;
+    uint32_t changed = 0;
+    int runs = 0;
+    x86::reg32 runStart = 0;
+    bool inRun = false;
+    if (!first)
+        text.append("\nguest pages changed since the last beat (one word per 4 KB, address space ends 0x%08x):",
+                    unsigned(s_arenaSize));
+    for (x86::reg32 page = 0; page <= s_watchPages; ++page)
+    {
+        bool differs = false;
+        if (page < s_watchPages)
+        {
+            const uint32_t word = *reinterpret_cast<const volatile uint32_t*>(g_guestBase + page * 4096);
+            differs = !first && word != s_watchWords[page];
+            s_watchWords[page] = word;
+        }
+        if (differs)
+        {
+            ++changed;
+            if (!inRun)
+            {
+                inRun = true;
+                runStart = page;
+            }
+            continue;
+        }
+        if (inRun)
+        {
+            inRun = false;
+            if (runs++ < MaxRuns)
+                text.append(" 0x%08x+%uK", unsigned(runStart * 4096), unsigned((page - runStart) * 4));
+        }
+    }
+    if (!first)
+        text.append("%s; %u pages in %d runs", runs > MaxRuns ? " ..." : "", unsigned(changed), runs);
 }
 
 MemMap::MemMap(x86::reg32 size)

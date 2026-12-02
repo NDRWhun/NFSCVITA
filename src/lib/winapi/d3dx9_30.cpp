@@ -6,6 +6,7 @@
 #include <winapi/support.h>
 #include <lib/guest.h>
 #include <lib/heap.h>
+#include <lib/memmap.h>
 #include <platform/config.h>
 #include <platform/log.h>
 #include <recomp.h>
@@ -31,6 +32,51 @@ const HRESULT D3D_OK = 0;
 const HRESULT D3DERR_INVALIDCALL = 0x8876086C;
 const HRESULT D3DERR_NOTAVAILABLE = 0x8876086A;
 const HRESULT D3DXERR_INVALIDDATA = 0x88760B59;
+
+// d3dx_guest_scratch=1: the texture loaders' pixel buffers (a 1024x1024 level is 4 MB, several at once) come from
+// the guest heap, which has tens of MB free, instead of the 32 MB host heap, where a 4 MB block needs that much
+// contiguous room. Falls back to the host heap when the guest heap has no room. The buffers hold the same bytes
+// either way.
+bool guestScratch()
+{
+    static const bool on = pf::Config::getBool("d3dx_guest_scratch", true);
+    return on;
+}
+
+template<typename T>
+struct ScratchAllocator
+{
+    typedef T value_type;
+    ScratchAllocator() = default;
+    template<typename U> ScratchAllocator(const ScratchAllocator<U>&) {}
+
+    T* allocate(size_t count)
+    {
+        const size_t bytes = count * sizeof(T);
+        if (guestScratch() && bytes && bytes <= 0x7fffffffu)
+        {
+            if (const x86::reg32 block = heap::allocate(x86::reg32(bytes), false))
+                return reinterpret_cast<T*>(g_guestBase + block);
+        }
+        return static_cast<T*>(::operator new(bytes));
+    }
+
+    void deallocate(T* pointer, size_t)
+    {
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(pointer);
+        if (p >= g_guestBase && MemMap::isGuestRange(x86::reg32(p - g_guestBase), 1) &&
+            heap::release(x86::reg32(p - g_guestBase)))
+            return;
+        ::operator delete(pointer);
+    }
+};
+template<typename T, typename U>
+bool operator==(const ScratchAllocator<T>&, const ScratchAllocator<U>&) { return true; }
+template<typename T, typename U>
+bool operator!=(const ScratchAllocator<T>&, const ScratchAllocator<U>&) { return false; }
+
+// BGRA pixels or raw level bytes of a texture load.
+typedef std::vector<uint8_t, ScratchAllocator<uint8_t>> Pixels;
 
 void load(x86::reg32 address, float* out, uint32_t count)
 {
@@ -374,10 +420,10 @@ bool toArgb(DWORD format, const x86::reg8* src, uint32_t pitch, uint32_t w, uint
 }
 
 // Halves a BGRA image with a 2x2 box filter (rounded average of the covered texels).
-std::vector<uint8_t> boxHalve(const std::vector<uint8_t>& in, uint32_t w, uint32_t h)
+Pixels boxHalve(const Pixels& in, uint32_t w, uint32_t h)
 {
     const uint32_t nw = std::max<uint32_t>(w / 2, 1), nh = std::max<uint32_t>(h / 2, 1);
-    std::vector<uint8_t> out(size_t(nw) * nh * 4);
+    Pixels out(size_t(nw) * nh * 4);
     for (uint32_t y = 0; y < nh; ++y)
     {
         for (uint32_t x = 0; x < nw; ++x)
@@ -983,7 +1029,7 @@ bool encodable(DWORD format)
 }
 
 // Pixels of a rectangle of a level as BGRA bytes, rows packed.
-void readRect(DWORD format, const uint8_t* bits, uint32_t pitch, const RECT& r, std::vector<uint8_t>& out)
+void readRect(DWORD format, const uint8_t* bits, uint32_t pitch, const RECT& r, Pixels& out)
 {
     const uint32_t w = uint32_t(r.right - r.left), h = uint32_t(r.bottom - r.top);
     out.resize(size_t(w) * h * 4);
@@ -997,7 +1043,7 @@ void readRect(DWORD format, const uint8_t* bits, uint32_t pitch, const RECT& r, 
     // Blocks from the one holding the top-left pixel, then the rectangle cut out of them.
     const uint32_t x0 = uint32_t(r.left) & ~3u, y0 = uint32_t(r.top) & ~3u;
     const uint32_t bw = uint32_t(r.right) - x0, bh = uint32_t(r.bottom) - y0;
-    std::vector<uint8_t> blocks(size_t(bw) * bh * 4);
+    Pixels blocks(size_t(bw) * bh * 4);
     toArgb(format, bits + y0 / 4 * pitch + x0 / 4 * (format == D3DFMT_DXT1 ? 8 : 16), pitch, bw, bh, blocks.data());
     for (uint32_t y = 0; y < h; ++y)
         memcpy(out.data() + size_t(y) * w * 4, blocks.data() + (size_t(y + uint32_t(r.top) - y0) * bw +
@@ -1147,7 +1193,7 @@ float linearToSrgb(float v)
 
 // Resamples BGRA pixels sw x sh to dw x dh with the filter (D3DX_FILTER_* type and flags); quantization to bytes
 // rounds, adds a 4x4 ordered dither (DITHER) or diffuses the error (DITHER_DIFFUSION) when dither is set.
-std::vector<uint8_t> resample(const std::vector<uint8_t>& src, uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh,
+Pixels resample(const Pixels& src, uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh,
                               DWORD filter, bool dither)
 {
     static const uint8_t bayer[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
@@ -1163,7 +1209,7 @@ std::vector<uint8_t> resample(const std::vector<uint8_t>& src, uint32_t sw, uint
     const bool srgbOut = (filter & D3DX_FILTER_SRGB_OUT) != 0;
     const bool diffuse = dither && (filter & D3DX_FILTER_DITHER_DIFFUSION);
     const bool ordered = dither && !diffuse && (filter & D3DX_FILTER_DITHER);
-    std::vector<uint8_t> out(size_t(dw) * dh * 4);
+    Pixels out(size_t(dw) * dh * 4);
     std::vector<float> row(size_t(dw) * 4), error(diffuse ? size_t(dw + 2) * 4 * 2 : 0);
     for (uint32_t y = 0; y < dh; ++y)
     {
@@ -1570,7 +1616,7 @@ HRESULT D3DXCreateCubeTextureFromFileInMemory(WinApplication* app, x86::CPU& cpu
     const x86::reg8* face = image.data;
     for (uint32_t f = 0; f < 6; ++f)
     {
-        std::vector<uint8_t> argb;
+        Pixels argb;
         const x86::reg8* level = face;
         for (uint32_t l = 0; l < levels; ++l)
         {
@@ -1820,7 +1866,7 @@ HRESULT D3DXLoadSurfaceFromSurface(WinApplication* app, x86::CPU& cpu, x86::reg3
     d3d9::D3DLOCKED_RECT sl, dl;
     if (s->LockRect(app, cpu, &sl, nullptr, d3d9::D3DLOCK_READONLY) != D3D_OK)
         return D3DERR_INVALIDCALL;
-    std::vector<uint8_t> pixels;
+    Pixels pixels;
     if (raw)
     {
         pixels.resize(size_t(rowBytes) * rows);

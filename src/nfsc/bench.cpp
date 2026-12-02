@@ -35,6 +35,7 @@ void sub_7fb090(win32::WinApplication* app, x86::CPU& cpu);    // WRoadNav::Find
 void sub_427bf0(win32::WinApplication* app, x86::CPU& cpu);    // AIVehicle::ResetVehicleToRoadPos
 void sub_7fb060(win32::WinApplication* app, x86::CPU& cpu);    // WRoadNav::CancelPathFinding
 void sub_4194b0(win32::WinApplication* app, x86::CPU& cpu);    // AIVehicleHuman::SetAiControl
+void sub_6516d0(win32::WinApplication* app, x86::CPU& cpu);    // Game_PreventPlayerBeingBusted
 
 namespace bench {
 
@@ -171,6 +172,10 @@ const float ResetNodeMinDistance = 40.0f;
 const float ResetNodeMaxDistance = 300.0f;
 const uint32_t MaxControlLines = 5;
 const float MaxStep = 100.0f;                   // longer moves in one frame are resets, not driven
+// The cop manager's interface (0 while there is none). Game_PreventPlayerBeingBusted (0x6516D0, the scripts' call)
+// sets every pursuit's busted timer (+0x138, which AIPursuit::OnTask raises while the cops hold the car and which
+// ends in the arrest at its limit) back to 0 through the manager's slot 4 (0x423380).
+const x86::reg32 CopManager = 0x00A9E874;
 
 const char* const s_flowNames[] = {
     "none", "loading front end", "unloading front end", "in front end", "loading region", "loading track",
@@ -200,6 +205,9 @@ bool s_forwardSet = false;          // the bench set the nav's bOnlyPathfindForw
 uint32_t s_timeouts = 0;
 int s_targetLines = 0;
 bool s_aiSeen = false;
+// bench_no_bust: the player's car is never arrested (arrests end the roam: the game goes back to the front end, and
+// enough of them end it with every car impounded).
+bool s_noBust = true;
 bool s_resetRequest = false;
 bool s_resetElsewhere = false;      // the reset request is for another road node
 bool s_retryTarget = false;
@@ -855,6 +863,7 @@ void configureRoam()
 {
     const int traffic = std::min(std::max(pf::Config::getInt("bench_traffic", 100), 0), 100);
     const bool cops = pf::Config::getBool("bench_cops", true);
+    s_noBust = cops && pf::Config::getBool("bench_no_bust", true);
     s_seconds = pf::Config::getInt("bench_seconds", DefaultRoamSeconds);
     if (s_seconds <= 0)
         s_seconds = DefaultRoamSeconds;
@@ -874,7 +883,8 @@ void configureRoam()
     const char* car = reinterpret_cast<const char*>(win32::g_guestBase + dword(SkipFePlayerCar));
     pf::logInfo("bench: on, free roam, car %s driven by the AI to road nodes %.0f-%.0f m away, traffic %d%%, "
                 "cops %s, seed 0x%08X, no profile, measure %d s from the car's first %.0f m, %s", car,
-                TargetMinDistance, TargetMaxDistance, traffic, cops ? "on" : "off", unsigned(fixedSeed()), s_seconds,
+                TargetMinDistance, TargetMaxDistance, traffic, !cops ? "off" : s_noBust ? "on (no arrests)" : "on",
+                unsigned(fixedSeed()), s_seconds,
                 MovedToStart, s_exit ? "quit after the summary" : "keep running after the summary");
 
     s_frames.assign(std::min<uint32_t>(MaxFrames, uint32_t(s_seconds) * 60 + 600), 0);
@@ -988,6 +998,9 @@ void humanUpdate(win32::WinApplication* app, x86::CPU& cpu)
         return;
     static int s_state = -1;
     const x86::reg32 ai = cpu.ecx;
+    // bench_no_bust: on every update of the player's AI (each sim step) while a cop manager exists.
+    if (s_noBust && dword(CopManager))
+        callGuest(app, cpu, &sub_6516d0, 0, {});
     const x86::reg32 nav = dword(ai + HumanDriveToNav);
     const bool valid = nav && byte(nav + NavValid);
     if (valid && s_aiSeen && !byte(ai + HumanAiControl))

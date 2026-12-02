@@ -5,6 +5,7 @@
 #include    <cpu.h>
 #include    <fpu.h>
 #include    <lib/memmap.h>
+#include    <platform/watchdog.h>
 #include    <atomic>
 #include    <cstring>
 #include    <initializer_list>
@@ -217,6 +218,10 @@ public:
     static void yieldFromStub(WinApplication* app, const x86::CPU* cpu, const void* host);
 
     void terminate();
+
+    // Hang watchdog's stall probe (watchdog thread): samples the preemption points guest code reaches in waitMs and
+    // appends them to out; memory only, no kernel query of another thread.
+    static void probeGuest(pf::watchdog::Text& out, int waitMs);
 
 public:
     // Inlined at every call site, so each site calls its methods through an indirect branch of its own; only the

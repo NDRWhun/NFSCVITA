@@ -8,6 +8,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <cstring>
@@ -518,9 +519,20 @@ x86::reg32 File::read(void* buffer, x86::reg32 max, x86::reg32* totalRead)
             *totalRead = x86::reg32(::read(fd, buffer, max));
     }
     release();
-    if (m_readFilter && offset >= 0 && *totalRead != x86::reg32(-1))
+    if (*totalRead == x86::reg32(-1))
+    {
+        // A failed read reports no bytes (as ReadFile does), and is logged: the first 16, then one in 256.
+        static std::atomic<uint32_t> s_failedReads{0};
+        const uint32_t failed = s_failedReads.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (failed <= 16 || !(failed & 255))
+            pf::logError("file: read of %u bytes at %d from %s failed (errno %d, failure %u)", unsigned(max),
+                         int(offset), m_filename.c_str(), errno, unsigned(failed));
+        *totalRead = 0;
+        return 0;
+    }
+    if (m_readFilter && offset >= 0)
         m_readFilter(x86::reg32(offset), static_cast<x86::reg8*>(buffer), *totalRead);
-    return *totalRead != x86::reg32(-1);
+    return 1;
 }
 
 x86::reg32 File::write(const void* buffer, x86::reg32 max, x86::reg32* totalWritten)

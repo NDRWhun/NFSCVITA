@@ -727,34 +727,56 @@ void WinApplication::terminate()
 
 // Watchdog thread: where the threads running guest code are, from their preemption points over SampleWaitMs;
 // meanwhile a raised waiter count sends each allowPreemption call to yieldContext. Code addresses beside watchReport's.
-static void logGuestSamples(std::atomic<int>& preemptWaiters, const void* anchor)
+// Samples the preemption points for up to waitMs; appends the distinct ones and returns how many points were reached.
+static uint32_t sampleGuestPoints(std::atomic<int>& preemptWaiters, int waitMs, pf::watchdog::Text& text,
+                                  int* count)
 {
-    const int SampleWaitMs = 300;
     for (std::atomic<bool>& ready : s_sampleReady)
         ready.store(false, std::memory_order_relaxed);
     s_sampleClaimed.store(0, std::memory_order_relaxed);
     s_samplePoints.store(0, std::memory_order_relaxed);
     s_sampling.store(true, std::memory_order_seq_cst);
     preemptWaiters.fetch_add(1, std::memory_order_seq_cst);
-    for (int waited = 0; waited < SampleWaitMs && s_sampleClaimed.load(std::memory_order_relaxed) < SampleMax;
+    for (int waited = 0; waited < waitMs && s_sampleClaimed.load(std::memory_order_relaxed) < SampleMax;
          waited += 10)
         pf::sleepMs(10);
     preemptWaiters.fetch_sub(1, std::memory_order_seq_cst);
     s_sampling.store(false, std::memory_order_seq_cst);
-    static char s_text[SampleMax * 56 + 1];
-    pf::watchdog::Text text(s_text, sizeof(s_text));
-    int count = 0;
+    *count = 0;
     for (int i = 0; i < SampleMax; ++i)
     {
         if (!s_sampleReady[i].load(std::memory_order_acquire))
             continue;
-        ++count;
+        ++*count;
         text.append(" thread 0x%x host %p esp 0x%08x;", unsigned(s_sampleThread[i]), s_sampleHost[i],
                     s_sampleEsp[i]);
     }
+    return s_samplePoints.load(std::memory_order_relaxed);
+}
+
+static void logGuestSamples(std::atomic<int>& preemptWaiters, const void* anchor)
+{
+    const int SampleWaitMs = 300;
+    static char s_text[SampleMax * 56 + 1];
+    pf::watchdog::Text text(s_text, sizeof(s_text));
+    int count = 0;
+    const uint32_t points = sampleGuestPoints(preemptWaiters, SampleWaitMs, text, &count);
     pf::watchdog::line("watchdog: guest code reached %u preemption point(s) in %d ms%s%s (watchReport at %p)",
-                       s_samplePoints.load(std::memory_order_relaxed), SampleWaitMs,
-                       count ? ":" : ": native code or shims", text.text(), anchor);
+                       points, SampleWaitMs, count ? ":" : ": native code or shims", text.text(), anchor);
+}
+
+void WinApplication::probeGuest(pf::watchdog::Text& out, int waitMs)
+{
+    WinApplication* app = s_watchApp;
+    if (!app)
+        return;
+    static char s_text[SampleMax * 56 + 1];
+    pf::watchdog::Text text(s_text, sizeof(s_text));
+    int count = 0;
+    const uint32_t points = sampleGuestPoints(app->m_preemptWaiters, waitMs, text, &count);
+    out.append("\nguest preemption points in %d ms: %u%s%s (probeGuest at %p; ELF = host - that + its ELF address)",
+               waitMs, unsigned(points), count ? ":" : ", none: native code, shims or no guest code",
+               text.text(), reinterpret_cast<const void*>(&WinApplication::probeGuest));
 }
 
 // Watchdog thread; the lock fields are read without the lock, so they may be a moment old.

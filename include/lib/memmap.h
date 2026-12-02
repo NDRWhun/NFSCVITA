@@ -4,6 +4,8 @@
 #include <x86.h>
 #include <vector>
 
+namespace pf { namespace watchdog { class Text; } }
+
 namespace win32
 {
 
@@ -48,6 +50,9 @@ public:
     static void logInUse();
     // Guest memory in use as a hang watchdog line: no lock, so the count may be a moment old.
     static void watchInUse();
+    // Hang watchdog's stall probe (watchdog thread, memory reads only): one word per 4 KB page of the guest address
+    // space is kept; appends the page runs whose word changed since the last call (none at the first call).
+    static void watchChanges(pf::watchdog::Text& text, bool first);
 
     static void fillDebugGraph(x86::reg16* graph);
     static void fillDebugGraph(x86::reg32* graph);

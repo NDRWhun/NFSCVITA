@@ -239,6 +239,10 @@ NATIVE_OVERRIDES = [
     0x55cfd0,   # GetTextureInfo (under the game state lock while a display call overlaps)
     0x8127b0,   # WCollisionMgr::GetInstanceListGuts
     0x812a70,   # WCollisionMgr::GetInstanceListGuts
+    0x817060,   # WWorldPos::FindClosestFace(WCollider const*) (collider_lock: under the collider's lock on the display thread)
+    0x816ac0,   # WCollider::Refresh(Vector4 const*) (collider_lock: under the collider's lock)
+    0x816bf0,   # WCollider::Refresh(Vector3 const&, float, bool) (collider_lock)
+    0x812440,   # WCollider::InvalidateAllCachedData (collider_lock)
     0x7a0590,   # VisibleSectionManager::FindDrivableSection(int) (under the game state lock, as GetTextureInfo)
     0x7a4680,   # TrackStreamer::DetermineStreamingSections (the same, for its inlined copy of that search)
     0x7a3160,   # VisibleSectionManager::ActivateOverlay (the same, for its inlined copy of that search)

@@ -6,6 +6,7 @@
 #include <platform/log.h>
 #include <platform/perf.h>
 #include <platform/texture.h>
+#include <platform/watchdog.h>
 #include <psp2/kernel/error.h>
 #include <algorithm>
 #include <cstdio>
@@ -724,12 +725,15 @@ render::Frame* FrameRenderer::beginFrame(uint32_t width, uint32_t height)
     Slot& s = m_slots[index % Slots];
     if (s.inFlight)
     {
+        watchdog::gxmStep("beginFrame: frame slot wait (sceGxmNotificationWait)");
         sceGxmNotificationWait(&s.done);
         s.inFlight = false;
         m_completed = std::max(m_completed, s.frame.index);
     }
     completedFrame();
+    watchdog::gxmStep("beginFrame: free pending");
     freePending();
+    watchdog::gxmStep("beginFrame: done");
 
     // Back buffers of another size than the display are drawn offscreen and scaled when shown.
     s.forceOffscreen = false;
@@ -791,9 +795,11 @@ void FrameRenderer::waitFrame(uint32_t index)
     Slot& s = m_slots[index % Slots];
     if (s.inFlight && s.frame.index == index)
     {
+        watchdog::gxmStep("waitFrame: gpu query wait (sceGxmNotificationWait)");
         sceGxmNotificationWait(&s.done);
         s.inFlight = false;
         m_completed = std::max(m_completed, index);
+        watchdog::gxmStep("waitFrame: done");
     }
 }
 

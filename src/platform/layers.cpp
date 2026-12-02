@@ -16,6 +16,7 @@
 namespace pf { namespace layers {
 
 bool g_on = false;
+bool g_passTags = false;
 std::atomic<uint8_t> g_layer{LayerGame};
 std::atomic<uint8_t> g_pass{PassOther};
 std::atomic<uint16_t> g_shim{0};
@@ -207,6 +208,7 @@ int sampler(void*)
 void configure()
 {
     g_on = pf::perf::enabled() && pf::Config::getBool("fx_profile", false);
+    g_passTags = g_on || pf::Config::getBool("watchdog_crumbs", false);
     if (!g_on)
         return;
     s_periodUs = uint32_t(std::max(50, std::min(5000, pf::Config::getInt("fx_profile_us", 250))));
@@ -241,6 +243,8 @@ void shimCalled(uint16_t shim)
 
 void callStart()
 {
+    if (g_passTags)
+        g_pass.store(PassOther, std::memory_order_relaxed);
     if (!g_on)
         return;
     if (!s_displayThread.load(std::memory_order_relaxed))

@@ -157,6 +157,9 @@ target_compile_definitions(NFSCVITA.elf PRIVATE ${NFSC_RUNTIME_DEFINES})
 target_include_directories(NFSCVITA.elf PRIVATE ${NFSC_INCLUDES})
 # Nothing references the main thread's stack size; keep it from being collected so the loader sees it.
 target_link_options(NFSCVITA.elf PRIVATE -Wl,--gc-sections -Wl,--undefined=sceUserMainThreadStackSize)
+# Host heap allocations go through src/platform/hostheap.cpp (failure lines, the reserve, heap_owners).
+target_link_options(NFSCVITA.elf PRIVATE -Wl,--wrap=malloc -Wl,--wrap=free -Wl,--wrap=calloc -Wl,--wrap=realloc
+                    -Wl,--wrap=memalign)
 if(NFSC_CLANG)
   target_link_options(NFSCVITA.elf PRIVATE ${NFSC_CLANG_LINK_FLAGS})
   target_link_libraries(NFSCVITA.elf ${NFSC_CLANG_LIBRARIES})

@@ -12,9 +12,11 @@
 #include <lib/scheduler.h>
 #include <lib/teb.h>
 #include <native.h>
+#include <platform/config.h>
 #include <platform/perf.h>
 #include <recomp.h>
 
+#include <algorithm>
 #include <atomic>
 
 namespace nfsc
@@ -222,6 +224,114 @@ NFSC_GAME_STATE_LOCKED(7a3160)
 // Walks of that list: FindDrivableSection(bVector3) (below), FindClosestBoundary (below).
 
 #undef NFSC_GAME_STATE_LOCKED
+
+namespace
+{
+
+// collider_lock: a car's collider (its instance cache list at +0x5c and the caches' face vectors) is rebuilt by the
+// sim (RigidBody::UpdateCollider -> WCollider::Refresh; InvalidateAllCachedData, also per collider from
+// InvalidateIntersectingColliders) while the display call's car shadow and Render walk it (WWorldPos::FindClosestFace
+// -> FindClosestFaceInternal, whose loops end on cursor == end, reloading the end).
+// 1: a lock per collider (16 recursive stripes by the collider's address), taken by those writers on the game thread
+// while a display call runs beside it and by the display thread's FindClosestFace; 2: the game state lock instead.
+enum ColliderMode { ColliderOff, ColliderStripes, ColliderStateLock };
+const int ColliderStripeCount = 16;
+pf::LwMutex* s_colliderStripes[ColliderStripeCount];
+
+int colliderMode()
+{
+    static const int s_mode = []
+    {
+        const int mode = std::max(0, std::min(2, pf::Config::getInt("collider_lock", 1)));
+        if (mode == ColliderStripes)
+        {
+            for (pf::LwMutex*& stripe : s_colliderStripes)
+                stripe = new pf::LwMutex("collider", true);
+        }
+        return mode;
+    }();
+    return s_mode;
+}
+
+pf::LwMutex& colliderStripe(x86::reg32 collider)
+{
+    return *s_colliderStripes[((collider >> 3) * 2654435761u) >> 28];
+}
+
+// Runs a writer of the collider at thisAddress (thiscall: ecx) on the game thread.
+void colliderWriter(win32::WinApplication* app, x86::CPU& cpu, win32::MethodPtr guest, x86::reg32 function)
+{
+    const int mode = colliderMode();
+    // The game thread starts and ends display calls itself, so the flag cannot change during the call.
+    if (mode == ColliderOff || !display::concurrent() || display::onDisplayThread(cpu))
+    {
+        guest(app, cpu);
+        return;
+    }
+    if (mode == ColliderStateLock)
+    {
+        const StateLockGuard guard(app, cpu, function);
+        guest(app, cpu);
+        return;
+    }
+    pf::LwMutex& stripe = colliderStripe(cpu.ecx);
+    stripe.lock();
+    guest(app, cpu);
+    stripe.unlock();
+}
+
+}
+
+void sub_816ac0_guest(win32::WinApplication* app, x86::CPU& cpu);
+void sub_816bf0_guest(win32::WinApplication* app, x86::CPU& cpu);
+void sub_812440_guest(win32::WinApplication* app, x86::CPU& cpu);
+void sub_817060_guest(win32::WinApplication* app, x86::CPU& cpu);
+
+namespace native
+{
+
+// WCollider::Refresh(Vector4 const*), Refresh(Vector3 const&, float, bool) (EmptyLists, ReserveLists, PrepareRegion
+// and the instance lists), InvalidateAllCachedData.
+void sub_816ac0(win32::WinApplication* app, x86::CPU& cpu)
+{
+    colliderWriter(app, cpu, &sub_816ac0_guest, 0x816ac0);
+}
+
+void sub_816bf0(win32::WinApplication* app, x86::CPU& cpu)
+{
+    colliderWriter(app, cpu, &sub_816bf0_guest, 0x816bf0);
+}
+
+void sub_812440(win32::WinApplication* app, x86::CPU& cpu)
+{
+    colliderWriter(app, cpu, &sub_812440_guest, 0x812440);
+}
+
+// WWorldPos::FindClosestFace(WCollider const*, ...): on the display thread, under the collider's lock; the game
+// thread's own calls cannot race with its writes. A null collider takes the instance list path that builds its own
+// list.
+void sub_817060(win32::WinApplication* app, x86::CPU& cpu)
+{
+    const int mode = colliderMode();
+    const x86::reg32 collider = rc::ld32(cpu.esp + 4);
+    if (mode == ColliderOff || !collider || !display::onDisplayThread(cpu))
+    {
+        sub_817060_guest(app, cpu);
+        return;
+    }
+    if (mode == ColliderStateLock)
+    {
+        const StateLockGuard guard(app, cpu, 0x817060);
+        sub_817060_guest(app, cpu);
+        return;
+    }
+    pf::LwMutex& stripe = colliderStripe(collider);
+    stripe.lock();
+    sub_817060_guest(app, cpu);
+    stripe.unlock();
+}
+
+}
 
 void sub_7a3290_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_46db30_guest(win32::WinApplication* app, x86::CPU& cpu);

@@ -18,6 +18,8 @@
 #include <platform/log.h>
 #include <platform/perf.h>
 #include <platform/sync.h>
+#include <platform/time.h>
+#include <platform/watchdog.h>
 #include <recomp.h>
 #include <psp2/kernel/threadmgr.h>
 
@@ -82,6 +84,18 @@ pf::LwMutex s_deviceLock("display_device", true);
 pf::LwMutex s_barrierLock("display_barrier", true);
 // Game thread's waits for display calls in the current MainLoop frame (bench summary).
 uint32_t s_gameWaitUs = 0;
+
+// watchdog_crumbs: the display thread's breadcrumbs and the game thread's last barrier, plain stores read by the
+// hang watchdog's stall probe.
+bool s_crumbs = false;
+std::atomic<uint32_t> s_crumbCalls{0};
+std::atomic<uint32_t> s_crumbStartUs{0};
+std::atomic<bool> s_crumbInCall{false};
+std::atomic<const x86::CPU*> s_crumbCpu{nullptr};
+std::atomic<x86::reg32> s_crumbBarrierSite{0};
+std::atomic<bool> s_crumbBarrierEarly{false};
+std::atomic<uint32_t> s_crumbBarrierUs{0};
+std::atomic<x86::reg32> s_crumbGameBlock{0};
 
 // How a shim may run on the display thread without the execution lock.
 enum ShimClass : uint8_t
@@ -479,6 +493,13 @@ private:
             writeFpscr(m_fpscr);
             const uint32_t start = pf::perf::now();
             m_startUs = start;
+            if (s_crumbs)
+            {
+                s_crumbCpu.store(&m_cpu, std::memory_order_relaxed);
+                s_crumbStartUs.store(start, std::memory_order_relaxed);
+                s_crumbCalls.store(s_crumbCalls.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+                s_crumbInCall.store(true, std::memory_order_release);
+            }
             pf::layers::callStart();
             if (m_free)
             {
@@ -496,6 +517,8 @@ private:
                 m_app->unlockContext(m_cpu);
             }
             pf::layers::callEnd(pf::perf::now() - start);
+            if (s_crumbs)
+                s_crumbInCall.store(false, std::memory_order_release);
             bench::sample(bench::SeriesDisplay, pf::perf::now() - start);
             phases::displayDone(pf::perf::now() - start);
             scheduler::watchState(control, scheduler::WatchIdle);
@@ -622,11 +645,84 @@ void releaseFrontEnd()
 // MainLoop's flag that skips the frame's display call.
 const x86::reg32 SkipDisplay = 0x00a995d4;
 
+// Code addresses of the game among the first 256 words above esp (stale ones included: translated calls do not
+// store their return addresses).
+void appendStackCode(pf::watchdog::Text& text, x86::reg32 esp)
+{
+    const int Words = 256, MaxCodes = 16;
+    if (!win32::MemMap::isGuestRange(esp, Words * 4))
+    {
+        text.append(" (esp outside guest memory)");
+        return;
+    }
+    int found = 0;
+    for (int i = 0; i < Words && found < MaxCodes; ++i)
+    {
+        const x86::reg32 word = rc::ld32(esp + 4 * i);
+        if (inCode(word))
+        {
+            text.append(" +%x:0x%06x", unsigned(4 * i), unsigned(word));
+            ++found;
+        }
+    }
+}
+
+// The hang watchdog's stall probe (watchdog thread): memory reads, short sleeps, no lock, no kernel query of
+// another thread.
+void stallProbe(pf::watchdog::Text& text, uint32_t, uint32_t stalledBeat)
+{
+    static const char* const s_passNames[pf::layers::PassCount] = {
+        "other", "reflection", "envmap", "mirror", "depth", "main", "post", "hud" };
+    const uint32_t now = pf::perf::now();
+    const bool inCall = s_crumbInCall.load(std::memory_order_acquire);
+    const uint8_t pass = pf::layers::g_pass.load(std::memory_order_relaxed);
+    text.append("\ndisplay: call %u %s for %u ms, pass %s, layer %u, shim %u, gxm step '%s'",
+                unsigned(s_crumbCalls.load(std::memory_order_relaxed)), inCall ? "running" : "not running",
+                unsigned((now - s_crumbStartUs.load(std::memory_order_relaxed)) / 1000),
+                pass < pf::layers::PassCount ? s_passNames[pass] : "?",
+                unsigned(pf::layers::g_layer.load(std::memory_order_relaxed)),
+                unsigned(pf::layers::g_shim.load(std::memory_order_relaxed)),
+                pf::watchdog::g_gxmStep.load(std::memory_order_relaxed));
+    const x86::reg32 displayBlock = s_displayBlock.load(std::memory_order_relaxed);
+    if (displayBlock && win32::MemMap::isGuestRange(displayBlock, win32::teb::Size))
+        text.append("; last shim call from 0x%08x", unsigned(rc::ld32(displayBlock + win32::teb::LastShimCall)));
+    // The display thread's guest registers as its translated code last stored them (at calls), four times 5 ms
+    // apart: values that move show a loop that calls.
+    if (const volatile x86::CPU* cpu = s_crumbCpu.load(std::memory_order_relaxed))
+    {
+        for (int i = 0; i < 4; ++i)
+        {
+            if (i)
+                pf::sleepMs(5);
+            text.append("\ndisplay regs %d: eax %08x ecx %08x edx %08x ebx %08x esp %08x ebp %08x esi %08x edi %08x",
+                        i, unsigned(cpu->eax), unsigned(cpu->ecx), unsigned(cpu->edx), unsigned(cpu->ebx),
+                        unsigned(cpu->esp), unsigned(cpu->ebp), unsigned(cpu->esi), unsigned(cpu->edi));
+        }
+        text.append("\ndisplay stack code:");
+        appendStackCode(text, cpu->esp);
+    }
+    const x86::reg32 gameBlock = s_crumbGameBlock.load(std::memory_order_relaxed);
+    text.append("\ngame: last barrier %s at 0x%08x, %u ms ago", s_crumbBarrierEarly.load() ? "early" : "normal",
+                unsigned(s_crumbBarrierSite.load(std::memory_order_relaxed)),
+                unsigned((now - s_crumbBarrierUs.load(std::memory_order_relaxed)) / 1000));
+    if (gameBlock && win32::MemMap::isGuestRange(gameBlock, win32::teb::Size))
+        text.append("; last shim call from 0x%08x", unsigned(rc::ld32(gameBlock + win32::teb::LastShimCall)));
+    win32::WinApplication::probeGuest(text, 100);
+    win32::MemMap::watchChanges(text, stalledBeat == 1);
+}
+
 }
 
 void configure()
 {
     pf::layers::configure();
+    s_crumbs = pf::watchdog::crumbsOn();
+    if (s_crumbs)
+    {
+        pf::watchdog::setStallProbe(&stallProbe);
+        pf::logInfo("watchdog: crumbs on: beats without a frame first get the display thread's pass, call, guest "
+                    "registers and preemption points, the game thread's last barrier and the guest pages changed");
+    }
     // fx_profile tags the shims in the gate's enter call, so it keeps every call.
     s_shimInline = pf::Config::getBool("shim_display_inline", true) && !pf::layers::on();
     s_overlap = std::max(0, std::min(4, pf::Config::getInt("display_overlap", 4)));
@@ -774,6 +870,13 @@ void barrier(win32::WinApplication* app, x86::CPU& cpu, bool early, x86::reg32 s
     if (s_frontEnd)
         releaseFrontEnd();
     const uint32_t start = pf::perf::now();
+    if (s_crumbs)
+    {
+        s_crumbBarrierSite.store(site ? site : stackSite(cpu), std::memory_order_relaxed);
+        s_crumbBarrierEarly.store(early, std::memory_order_relaxed);
+        s_crumbBarrierUs.store(start, std::memory_order_relaxed);
+        s_crumbGameBlock.store(cpu.efs, std::memory_order_relaxed);
+    }
     pf::perf::blocking(pf::perf::BlockOther);
     uint32_t woken = start;
     bool lockTaken = false;
