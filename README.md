@@ -97,7 +97,8 @@ The settings file `ux0:data/NFSCVITA/nfscvita.cfg` is optional; its keys are lis
 
 ## Known issues
 
-- Races run below 30 fps.
+- Not yet a steady 30 fps: races average about 29 fps with about a third of the frames late; free roam averages about
+  29.5 fps with about a fifth late. Short hitches remain while the world streams in.
 - Occasional crash from a call to a null address during play.
 - Out of memory when returning to the menus after a race, and while loading some larger career cutscenes.
 
