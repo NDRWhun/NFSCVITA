@@ -1,5 +1,4 @@
 #include "census.h"
-#include "overlap.h"
 
 #include <lib/memmap.h>
 #include <native.h>
@@ -84,11 +83,6 @@ void setCensusMarking(bool on)
 namespace nfsc
 {
 
-// Translated bodies of the overridden guest functions.
-void sub_476b20_guest(win32::WinApplication* app, x86::CPU& cpu);
-void sub_476d70_guest(win32::WinApplication* app, x86::CPU& cpu);
-void sub_477230_guest(win32::WinApplication* app, x86::CPU& cpu);
-
 namespace census
 {
 
@@ -117,7 +111,7 @@ const x86::reg32 GameFlowState = 0x00A99BBC;
 const x86::reg32 FlowRacing = 6;
 // display_census=3: the display call's reads only, without hashing (census build).
 const int ModeReads = 3;
-// display_census=4: conflicts of overlapped display calls (census build, display_overlap).
+// display_census=4: conflicts of overlapped display calls (census build).
 const int ModeOverlap = 4;
 // display_census=5: conflicts of audio updates on the audio thread (census build, audio_parallel).
 const int ModeAudio = 5;
@@ -164,7 +158,7 @@ std::vector<uint8_t> s_readCounts;
 uint8_t* s_overlapReads = nullptr;
 uint8_t* s_mainWrites = nullptr;
 uint8_t* s_conflicts = nullptr;
-// display_overlap=4: the display thread's reads after its front end wait saw MainLoop's FEManager::Update end, and the
+// The display thread's reads after its front end wait saw MainLoop's FEManager::Update end, and the
 // game thread's writes during that update (census.h).
 uint8_t* s_lateReads = nullptr;
 uint8_t* s_frontEndWrites = nullptr;
@@ -620,11 +614,6 @@ void configure(const char* path)
         s_mode = 0;
     }
 #endif
-    if (s_mode == ModeOverlap && pf::Config::getInt("display_overlap", 4) == 0)
-    {
-        pf::logError("census: display_census=4 needs display_overlap=1-4");
-        s_mode = 0;
-    }
     if (s_mode == ModeAudio && pf::Config::getInt("audio_parallel", 0) == 0)
     {
         pf::logError("census: display_census=5 needs audio_parallel=1 or 2");
@@ -949,55 +938,6 @@ void audioEnd()
     if (s_mode == ModeAudio)
         endWindow();
 #endif
-}
-
-}
-
-namespace native
-{
-
-// bWareMalloc(size, name, ...): the block is tracked with the guest code that asked for it.
-void sub_476b20(win32::WinApplication* app, x86::CPU& cpu)
-{
-    if (!census::g_tracking)
-    {
-        sub_476b20_guest(app, cpu);
-        return;
-    }
-    const x86::reg32 size = rc::ld32(cpu.esp + 4);
-    const x86::reg32 name = rc::ld32(cpu.esp + 8);
-    const x86::reg32 site = rc::ld32(cpu.esp);
-    sub_476b20_guest(app, cpu);
-    if (cpu.eax)
-        census::allocated(census::HeapBlock, cpu.eax, size, site, name);
-}
-
-// bMalloc(size, flags): its block is tracked with bMalloc's caller instead.
-void sub_477230(win32::WinApplication* app, x86::CPU& cpu)
-{
-    if (!census::g_tracking)
-    {
-        sub_477230_guest(app, cpu);
-        return;
-    }
-    const x86::reg32 size = rc::ld32(cpu.esp + 4);
-    const x86::reg32 site = rc::ld32(cpu.esp);
-    sub_477230_guest(app, cpu);
-    if (cpu.eax)
-        census::allocated(census::HeapBlock, cpu.eax, size, site, 0);
-}
-
-// bFree(block): waits for the barrier while a display call runs beside the game thread.
-void sub_476d70(win32::WinApplication* app, x86::CPU& cpu)
-{
-    if (census::g_tracking)
-        census::released(census::HeapBlock, rc::ld32(cpu.esp + 4));
-    if (overlap::deferHeapFree(rc::ld32(cpu.esp + 4), cpu))
-    {
-        cpu.esp += 4;
-        return;
-    }
-    sub_476d70_guest(app, cpu);
 }
 
 }

@@ -436,8 +436,6 @@ int s_listRecorders = 0;
 uint32_t s_listWaits = 0;
 uint32_t s_listWaitUs = 0;
 uint32_t s_listWaitMax = 0;
-uint32_t s_listRaised = 0;
-uint32_t s_listRaisedUs = 0;
 
 // First log line's command list part: per frame recorded into lists, the ranges by recorder and the render thread's
 // waits for the helpers.
@@ -449,13 +447,12 @@ void appendLists(Line& line)
     line.append(" | lists %u frames: ranges", unsigned(s_listFrames));
     for (int i = 0; i < s_listRecorders; ++i)
         line.append("%s%.1f", i ? "/" : " ", s_listRanges[i] / frames);
-    line.append(", helper waits %.0f%% %.2f ms (max %.1f), raised %.0f%% %.2f ms", s_listWaits * 100.0 / frames,
-                s_listWaitUs / 1000.0 / frames, s_listWaitMax / 1000.0, s_listRaised * 100.0 / frames,
-                s_listRaisedUs / 1000.0 / frames);
+    line.append(", helper waits %.0f%% %.2f ms (max %.1f)", s_listWaits * 100.0 / frames,
+                s_listWaitUs / 1000.0 / frames, s_listWaitMax / 1000.0);
     s_listFrames = 0;
     for (uint32_t& ranges : s_listRanges)
         ranges = 0;
-    s_listWaits = s_listWaitUs = s_listWaitMax = s_listRaised = s_listRaisedUs = 0;
+    s_listWaits = s_listWaitUs = s_listWaitMax = 0;
 }
 
 }
@@ -694,11 +691,6 @@ void commandLists(const uint32_t* ranges, int recorders, ListWait wait, uint32_t
     ++s_listWaits;
     s_listWaitUs += waitUs;
     s_listWaitMax = std::max(s_listWaitMax, waitUs);
-    if (wait == ListRaised)
-    {
-        ++s_listRaised;
-        s_listRaisedUs += waitUs;
-    }
 }
 
 namespace
@@ -731,6 +723,10 @@ struct QueryStats
     WaitTimeline all, worst;
 };
 QueryStats s_query{};
+// The latest render start after submit of the waited frames since takeQueryRenderLate (display thread's waits).
+uint32_t s_queryRenderLate = 0;
+// Presents more than 50 ms after the previous one since takePresentsOver50.
+std::atomic<uint32_t> s_presentsOver50{0};
 
 // The last memory blocks allocated, and the interval's counts.
 const uint32_t RecentBlocks = 32;
@@ -863,12 +859,31 @@ void queryWait(uint32_t frame, uint32_t startUs, uint32_t endUs)
                              ? &s_moments[(frame - 2) % TimelineFrames] : nullptr;
     ++s_query.waits;
     s_query.us += endUs - startUs;
+    if (m.at[MomentRenderStart] && int32_t(m.at[MomentRenderStart] - m.at[MomentSubmit]) > 0)
+        s_queryRenderLate = std::max(s_queryRenderLate, m.at[MomentRenderStart] - m.at[MomentSubmit]);
+    else if (!m.at[MomentRenderStart] && int32_t(endUs - m.at[MomentSubmit]) > 0)
+        s_queryRenderLate = std::max(s_queryRenderLate, endUs - m.at[MomentSubmit]);
     addWait(s_query.all, m, flip, startUs, endUs);
     if (endUs - startUs >= s_query.worst.us)
     {
         s_query.worst = WaitTimeline{};
         addWait(s_query.worst, m, flip, startUs, endUs);
     }
+}
+
+uint32_t takeQueryRenderLate()
+{
+    if (!enabled())
+        return 0;
+    LwLockGuard guard(s_timelineLock);
+    const uint32_t late = s_queryRenderLate;
+    s_queryRenderLate = 0;
+    return late;
+}
+
+uint32_t takePresentsOver50()
+{
+    return s_presentsOver50.exchange(0, std::memory_order_relaxed);
 }
 
 void queryDone()
@@ -902,7 +917,7 @@ void frameShown(uint32_t vcount, uint32_t vblanks)
     LwLockGuard guard(s_timelineLock);
     if (s_shownVcount)
     {
-        const uint32_t held = vcount - s_shownVcount;
+        const uint32_t held = uint16_t(vcount - s_shownVcount); // the vblank count is 16 bits
         ++s_shownFrames;
         if (held > s_shownVblanks)
             ++s_shownLate;
@@ -929,6 +944,8 @@ bool framePresented(uint32_t drawCalls, uint32_t triangles)
     const uint32_t time = now();
     if (s_lastPresent && time - s_lastPresent > s_frameMax)
         s_frameMax = time - s_lastPresent;
+    if (s_lastPresent && time - s_lastPresent > 50000)
+        s_presentsOver50.fetch_add(1, std::memory_order_relaxed);
     s_lastPresent = time;
     if (observer)
         observer(time);
@@ -949,6 +966,8 @@ bool framePresented(uint32_t drawCalls, uint32_t triangles)
     const uint32_t preemptMax = s_preemptMax.exchange(0, std::memory_order_relaxed);
     const uint32_t gpuBusyCount = s_gpuBusyCount.exchange(0, std::memory_order_relaxed);
     const uint32_t gpuBusySum = s_gpuBusySum.exchange(0, std::memory_order_relaxed);
+    // This thread's lines go to the log writer, so the render thread takes the next frame at once.
+    const LogDefer deferred;
     Line line;
     line.append("perf: %.1f fps | frame %.1f ms (max %.1f) = game %.1f (preempted %.1f) + wait %.1f (fence %.1f) + gil "
                 "%.1f | render %.1f (queue %.1f) | gpu %.1f flip %.1f busy %.1f (%u%%) | %u calls %u tris (peak %u)"

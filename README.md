@@ -28,7 +28,7 @@
 
 </div>
 
-> **Status: in development.** No release yet.
+> **Status: Playtest 0.9.** An early test build; expect bugs.
 
 ## Requirements
 
@@ -39,10 +39,12 @@
 - About 5.4 GB free on the memory card
 - Overclocking is mandatory, for example with [PSVshell](https://github.com/Electry/PSVshell)
 - [CapUnlocker](https://github.com/GrapheneCt/CapUnlocker) is highly recommended
+- [kubridge](https://github.com/bythos14/kubridge) 0.3.1 or later is recommended for crash reports
+  (`ur0:tai/kubridge.skprx` under `*KERNEL`); the game runs without it
 
 ## Install
 
-1. Install `NFSCVITA.vpk` with VitaShell.
+1. Install `NFSCVITA-0.9.vpk` with VitaShell.
 2. Create the folder `ux0:data/NFSCVITA/` in VitaShell (or start the game once; it creates the folder and closes).
 3. On your PC, open the game folder (the one with `NFSC.exe`) and copy **everything inside it** to
    `ux0:data/NFSCVITA/` (VitaShell's FTP or USB mode works). `NFSC.exe` must end up at
@@ -92,8 +94,18 @@ Text fields open the Vita keyboard. To quit, use the PS button.
 
 ## Settings
 
-The settings file `ux0:data/NFSCVITA/nfscvita.cfg` is optional; its keys are listed in
-[docs/settings.md](docs/settings.md).
+No settings file is needed.
+
+## Reporting a problem
+
+Open an [issue](../../issues) and attach:
+
+| File | When |
+|------|------|
+| `ux0:data/NFSCVITA/nfscvita.log` | always; it is replaced at every start, so copy it first |
+| `ux0:data/NFSCVITA/crash.txt` | after a crash (with kubridge) |
+| `ux0:data/NFSCVITA/freeze.txt` | after a freeze |
+| a photo of the screen | when a freeze shows lines of text |
 
 ## Known issues
 

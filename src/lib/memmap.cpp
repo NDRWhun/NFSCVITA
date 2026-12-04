@@ -322,9 +322,9 @@ void MemMap::init(x86::reg32 baseAddress, const std::vector<Section>& sections)
     SceKernelFreeMemorySizeInfo free;
     free.size = sizeof(free);
     sceKernelGetFreeMemorySize(&free);
-    pf::logInfo("guest memory: %u bytes at %p; free user %u KB, cdram %u KB, phycont %u KB", s_arenaSize,
-                static_cast<void*>(g_guestBase), free.size_user / 1024, free.size_cdram / 1024,
-                free.size_phycont / 1024);
+    pf::logNote("memory: guest %u MB (%u bytes at %p); free user %u KB, cdram %u KB, phycont %u KB",
+                unsigned(s_simulatedMemory >> 20), unsigned(s_arenaSize), static_cast<void*>(g_guestBase),
+                unsigned(free.size_user / 1024), unsigned(free.size_cdram / 1024), unsigned(free.size_phycont / 1024));
     s_blockCount = s_simulatedMemory / 4096;
     s_blockSize = s_blockMapSize;
     x86::reg32 maxEnd = 0;

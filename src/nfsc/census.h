@@ -23,6 +23,27 @@ enum Kind
     KindCount
 };
 
+#ifdef NFSC_PLAYTEST
+// The playtest build has no census (census.cpp is not built).
+constexpr bool g_tracking = false;
+inline void configure(const char*) {}
+inline void allocated(Kind, x86::reg32, x86::reg32, x86::reg32, x86::reg32) {}
+inline void released(Kind, x86::reg32) {}
+inline void frameStart() {}
+inline void displayStart() {}
+inline void displayEnd() {}
+inline void handlerStart() {}
+inline void handlerEnd() {}
+inline bool recordsFrames() { return false; }
+inline void displayThreadStarted() {}
+inline void overlapStart() {}
+inline void overlapEnd() {}
+inline void frontEndUpdate(bool) {}
+inline void frontEndWaited() {}
+inline void audioThreadStarted() {}
+inline void audioStart() {}
+inline void audioEnd() {}
+#else
 extern bool g_tracking;
 
 // Reads the settings; before guest code runs. path: the report file.
@@ -41,15 +62,15 @@ void displayEnd();
 void handlerStart();
 void handlerEnd();
 
-// display_census 1-3 records frames (display_overlap stays off then).
+// display_census 1-3 records frames (display calls do not run beside the game thread then).
 bool recordsFrames();
-// display_census=4 in the census build, with display_overlap: lines the display thread reads and the game thread
-// writes while an overlapped call runs are conflicts; the first ones are logged, all go to census.txt.
+// display_census=4 in the census build: lines the display thread reads and the game thread writes while an
+// overlapped call runs are conflicts; the first ones are logged, all go to census.txt.
 // Display thread, once at its start; game thread as an overlapped call starts, and at its barrier.
 void displayThreadStarted();
 void overlapStart();
 void overlapEnd();
-// display_overlap=4: the call starts before MainLoop's FEManager::Update and its front end layer waits for that update,
+// The display call starts before MainLoop's FEManager::Update and its front end layer waits for that update,
 // so the update's writes conflict only with the display thread's reads before that wait, and the reads after it only
 // with the game thread's writes after the update. Game thread around the update (frontEndUpdate(true), (false)) beside a
 // call; display thread once its front end wait has seen the update end.
@@ -62,6 +83,7 @@ void frontEndWaited();
 void audioThreadStarted();
 void audioStart();
 void audioEnd();
+#endif
 
 }}
 

@@ -3,7 +3,6 @@
 // the shadow pass and texture lookups it cannot make.
 
 #include "hot.h"
-#include "scenery.h"
 
 #include <native.h>
 #include <recomp.h>
@@ -239,7 +238,6 @@ namespace native
 // a record per mesh of the model's solid that is in view and not hidden.
 void sub_729320(win32::WinApplication* app, x86::CPU& cpu)
 {
-    scenery::Recorded recorded(0x729320, cpu, 6, true);
     const x86::reg32 view = cpu.ecx;
     const x86::reg32 model = arg(cpu, 0);
     const x86::reg32 matrix = arg(cpu, 1);

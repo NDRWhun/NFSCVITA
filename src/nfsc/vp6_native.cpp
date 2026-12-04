@@ -1,5 +1,5 @@
 // VP6 movie frame decode (guest 0x87f970): the native decoder of vp6.cpp, its frame body run outside the execution
-// lock on a decode thread (vp6_core) with reconstruction threads on the other cores. shadow_vp6=1 runs it and the
+// lock on a decode thread on core 1 with reconstruction threads on the other cores. shadow_vp6=1 runs it and the
 // translated guest decoder on the same state and compares what they write.
 // The colour conversion 0x57dff0 hands whole frames to the movie texture as planes (shadow_vp6: native YUV to RGB).
 
@@ -37,8 +37,8 @@ constexpr x86::reg32 ResizeBuffers = 0x881996;   // frees and allocates the fram
 
 bool s_loaded = false;
 bool s_shadow = false;
-// Core of the decode thread, -1 to decode the frame body on the game's own decode thread.
-int s_core = 1;
+// Core of the decode thread that decodes the frame bodies.
+constexpr int DecodeCore = 1;
 
 // The decode thread runs above the guest threads and below the render, audio and timer threads; reconstruction
 // threads run just above guest threads of normal priority, so a row they claimed does not wait behind them.
@@ -257,11 +257,6 @@ pf::LwMutex* s_bodyThreadMutex = nullptr;
 // The frame body on the decode thread, or on the calling thread without one.
 void runFrameBody(x86::reg32 instance, x86::reg32 data, x86::reg32 argumentSlot)
 {
-    if (s_core < 0)
-    {
-        decodeFrameBody(instance, data, argumentSlot);
-        return;
-    }
     pf::LwLockGuard guard(*s_bodyThreadMutex);
     s_bodyThread.run(instance, data, argumentSlot);
 }
@@ -289,28 +284,19 @@ int s_convertDiffer = 0;
 void loadSettings()
 {
     s_loaded = true;
-    s_shadow = pf::Config::getBool("shadow_vp6", false);
-    s_core = pf::Config::getInt("vp6_core", 1);
+    s_shadow = pf::Config::devBool("shadow_vp6", false);
     const int cores = pf::cores::core3For(pf::cores::UseMovie) ? 4 : 3;
-    if (s_core >= cores)
-        pf::logInfo("vp6: vp6_core=%d is not an application core; the game's decode thread decodes", s_core);
-    if (s_core < 0 || s_core >= cores)
-        s_core = -1;
     s_bodyMutex = new pf::LwMutex("vp6 frame");
     vp6::setMemoryBase(uintptr_t(win32::g_guestBase));
     char where[64] = "";
-    if (s_core >= 0)
-    {
-        s_bodyThreadMutex = new pf::LwMutex("vp6 body");
-        s_bodyThread.start(pf::Thread::Cpu0 << s_core);
-    }
+    s_bodyThreadMutex = new pf::LwMutex("vp6 body");
+    s_bodyThread.start(pf::Thread::Cpu0 << DecodeCore);
     // One reconstruction thread on each other core.
-    const int decodeCore = s_core >= 0 ? s_core : pf::cores::core(pf::cores::Helper);
     int masks[MaxWorkers];
     int workers = 0;
     for (int core = 0; core < cores; ++core)
     {
-        if (core != decodeCore && workers < MaxWorkers)
+        if (core != DecodeCore && workers < MaxWorkers)
         {
             masks[workers++] = pf::Thread::Cpu0 << core;
             const size_t used = strlen(where);
@@ -319,10 +305,7 @@ void loadSettings()
     }
     if (workers != 0)
         s_pipeline.start(masks, workers);
-    char decoder[32] = "the game's decode thread";
-    if (s_core >= 0)
-        snprintf(decoder, sizeof(decoder), "a thread on core %d", s_core);
-    pf::logInfo("vp6: native decoder on %s%s%s%s, %s colour conversion", decoder,
+    pf::logInfo("vp6: native decoder on a thread on core %d%s%s%s, %s colour conversion", DecodeCore,
                 where[0] ? ", reconstruction threads on cores " : "", where,
                 s_shadow ? ", compared with the guest (shadow_vp6)" : "", s_shadow ? "CPU" : "GPU");
 }

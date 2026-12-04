@@ -611,7 +611,7 @@ NFSC_BANK_LIBRARY(8986b5, productAtMost, noRegions)
 
 void installLibrary()
 {
-    s_compare = pf::Config::getBool("shadow_banklib", false);
+    s_compare = pf::Config::devBool("shadow_banklib", false);
 }
 
 void logShadow()

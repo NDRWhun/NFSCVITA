@@ -32,13 +32,12 @@ void earlyBarrier(uint32_t site, uint32_t microseconds);
 
 // The serial part of a race frame: from the end of the game thread's first wait for the display call in a frame to
 // the start of the next display call. Its parts per frame on one line every 5 s: the barrier's drain (display thread
-// events, Direct3D releases, frees, section list moves and check), the deferred sim updates by kind, the section
-// activation left for the barrier, MainLoop's calls between its first flush and FEManager::Update, the deferred file
-// callbacks, FEManager::Update and the display call's start (section list copy); and the barriers that game code
-// there passes with no display call running (they would wait if a display call ran beside that code), by site.
+// events, Direct3D releases, frees, section list moves and check), the deferred sim updates by kind, MainLoop's calls
+// between its first flush and FEManager::Update, the deferred file callbacks, FEManager::Update and the display call's
+// start (section list copy); and the barriers that game code there passes with no display call running (they would
+// wait if a display call ran beside that code), by site.
 enum SerialPart { SerialEvents, SerialReleases, SerialFrees, SerialSections, SerialAnim, SerialWorld, SerialRender,
-                  SerialCamera, SerialStreaming, SerialPost, SerialFileCallbacks, SerialFrontEnd, SerialStart,
-                  SerialPartCount };
+                  SerialCamera, SerialPost, SerialFileCallbacks, SerialFrontEnd, SerialStart, SerialPartCount };
 enum SerialRegion { RegionNone, RegionPost, RegionFrontEnd, RegionCount };
 // Game thread at the end of the frame's first wait for the display call: the serial part begins.
 void serialArm();
@@ -54,18 +53,29 @@ void handoff(uint32_t goUs, uint32_t doneAt, uint32_t waitAt, uint32_t wokeAt, u
 // call's length on the display thread. On the handoff part: period = call + go + wake + relock + late + serial, so
 // the line accounts for the whole display-to-display interval.
 void period(uint32_t periodUs, uint32_t callUs);
+// Display thread: FEngine::Render's wait for the execution lock on a call beside the game thread (inside `hud`).
+void frontEndLock(uint32_t microseconds);
+// The over-50 census (perf_log, `perf: over 50` line every 5 s): each display-to-display period over 50 ms is put in
+// one class by what made it long. Display-led (the call before it took >= 40 ms and the game thread reached its barrier
+// less than 5 ms after it ended): the call's part with the largest excess (gpu query wait, split by whether the waited
+// frame's render start came > 15 ms after its submit; the front end layer's execution lock wait; the rest of the front
+// end layer; the car environment map faces; the main view; other). Otherwise game-led: an early barrier that
+// serialised the frame, or the largest of the serial part's loading pieces, the rest of the serial part, the deferred
+// updates, the loading beside the display call, the sim (3+ steps = catch-up) and the rest.
+// The line also gives the presented frames over 50 ms of the interval (the benchmark's measure) for comparison.
 // Game thread: a barrier passed with no display call running, in a region of the serial part.
 void serialBarrier(SerialRegion region, uint32_t site);
-// Game thread: MainLoop's first flush has ended (its barrier, updates and section activation) / its FEManager::Update
-// begins: the time between is SerialPost.
+// Game thread: MainLoop's first flush has ended (its barrier and updates) / its FEManager::Update begins: the time
+// between is SerialPost.
 void firstFlushEnd();
 void frontEndEntry();
 // The display thread's waits for FEManager::Update at FEngine::Render, and the waits that ran out.
 void frontEndWait(uint32_t microseconds, bool timedOut);
-// Game thread: the loading work of the serial part by piece (a section activation left for World_Service, MainLoop's
-// resource service, its queued file callbacks and TrackStreamer::ServiceNonGameState left for the barrier): one that
-// ran and its length, or one held over to the next frame (load_budget_ms). On the serial line.
-enum LoadPiece { LoadActivation, LoadService, LoadCallbacks, LoadNonGame, LoadPieceCount };
+// Game thread: the loading work of the serial part by piece (MainLoop's resource service, its queued file callbacks and
+// TrackStreamer::ServiceNonGameState left for the barrier, the steps of a track section activation run in the frame,
+// and the remaining steps run at once because game code needed the activation finished): one that ran and its
+// length, or one held over to the next frame while an activation is unfinished. On the serial line.
+enum LoadPiece { LoadService, LoadCallbacks, LoadNonGame, LoadSteps, LoadForced, LoadPieceCount };
 void loadPiece(LoadPiece piece, uint32_t microseconds);
 void loadHeld(LoadPiece piece);
 

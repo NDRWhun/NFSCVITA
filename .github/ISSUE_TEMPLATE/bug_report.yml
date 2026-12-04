@@ -1,0 +1,91 @@
+name: Bug report
+description: Something doesn't work, looks wrong, crashes, freezes or runs slowly
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! The log file answers most questions, so please always attach it:
+        `ux0:data/NFSCVITA/nfscvita.log` (copy it right after the problem happens, before starting the game again).
+        After a crash or a freeze, also attach `ux0:data/NFSCVITA/crash.txt` or `ux0:data/NFSCVITA/freeze.txt`.
+
+  - type: input
+    id: version
+    attributes:
+      label: Port version
+      description: Shown on the LiveArea screen and in the first line of nfscvita.log.
+      placeholder: "Playtest 0.9"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: game
+    attributes:
+      label: Game version
+      options:
+        - 1.4, NFSC.exe SHA-256 matches the README
+        - Other / not sure
+    validations:
+      required: true
+
+  - type: input
+    id: language
+    attributes:
+      label: Game language
+      placeholder: "English"
+    validations:
+      required: true
+
+  - type: textarea
+    id: mods
+    attributes:
+      label: Mods, translations or patches
+      description: Anything added to or changed in the game folder (fan translations, texture packs, widescreen or other fixes). Write "none" if it's a plain copy.
+      placeholder: "none"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: setup
+    attributes:
+      label: Vita setup
+      options:
+        - label: The CPU runs at 500 MHz (for example with PSVshell)
+          required: true
+        - label: CapUnlocker is installed
+        - label: kubridge is installed (crash reports)
+
+  - type: input
+    id: console
+    attributes:
+      label: Console and firmware
+      placeholder: "PS Vita 2000, 3.65 Ensō"
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens
+      description: What you did, what happened, and what you expected instead. For slowdowns, say where (event, area of the city, menu) and roughly what frame rate. For a freeze, say whether the screen showed lines of text (a photo of that screen helps).
+      placeholder: |
+        1. Career, free roam in Kempton
+        2. Start a circuit race at ...
+        3. The game freezes during the loading screen
+    validations:
+      required: true
+
+  - type: textarea
+    id: settings
+    attributes:
+      label: Settings
+      description: |
+        If your report depends on game settings or your career, attach your profile folder from `ux0:data/NFSCVITA/save/` as a .zip.
+        If you made `ux0:data/NFSCVITA/nfscvita.cfg`, paste its contents here.
+      render: text
+
+  - type: textarea
+    id: files
+    attributes:
+      label: Log and media
+      description: Drag nfscvita.log here (required; drag and drop or paste works in this box), and crash.txt or freeze.txt after a crash or a freeze. Screenshots, a photo of the freeze screen or a short video help a lot. Large videos can go in a .zip or a link.
+    validations:
+      required: true

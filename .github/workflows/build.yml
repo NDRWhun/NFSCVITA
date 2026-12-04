@@ -36,3 +36,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'configure failed' }
           cmake --build build-check
           if ($LASTEXITCODE -ne 0) { throw 'build failed' }
+
+      - name: Compile the runtime of the playtest build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . ./tools/env.ps1
+          $env:NFSC_LLVM = Get-Dependency 'llvm'
+          cmake -S . -B build-check-playtest -G Ninja '-DCMAKE_TOOLCHAIN_FILE=cmake/vita-clang.cmake' '-DCMAKE_BUILD_TYPE=Release' '-DNFSC_RUNTIME_CHECK=ON' '-DNFSC_PLAYTEST=ON'
+          if ($LASTEXITCODE -ne 0) { throw 'configure failed' }
+          cmake --build build-check-playtest
+          if ($LASTEXITCODE -ne 0) { throw 'build failed' }

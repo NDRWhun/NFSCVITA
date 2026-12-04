@@ -1,4 +1,4 @@
-// Around a display call running beside the game thread (display_overlap): events the display thread posts wait for
+// Around a display call running beside the game thread: events the display thread posts wait for
 // the barrier in a buffer of its own, and code that loads or unloads data waits for the barrier first (and for an audio
 // update running beside the game thread, audio_parallel).
 
@@ -12,12 +12,10 @@
 
 #include <lib/memmap.h>
 #include <native.h>
-#include <platform/config.h>
 #include <platform/log.h>
 #include <platform/perf.h>
 #include <recomp.h>
 
-#include <algorithm>
 #include <cstring>
 #include <vector>
 
@@ -118,13 +116,6 @@ const x86::reg32 ResourceFiles = 0x00a99c58;
 const x86::reg32 ResourceLoaded = 0x30;
 const x86::reg32 ResourceReading = 0x2c;
 const x86::reg32 MaxResourceFiles = 4096;
-// load_budget_ms: once the serial part's loading work of a frame (from its barrier) has taken this long, the deferred
-// resource service and the deferred queued file callbacks wait for the next frame's barrier; a piece held once runs at
-// the next one.
-uint32_t s_loadBudgetUs = 0;
-uint32_t s_loadSpentUs = 0;
-bool s_serviceHeld = false;
-bool s_callbacksHeld = false;
 // AcidEffect: deletion subscriber's context and callback.
 const x86::reg32 EffectSubscriber = 0x60;
 const x86::reg32 EffectSubscriberCallback = 0x70;
@@ -172,19 +163,6 @@ bool serviceWouldWait()
         if (!rc::ld32(file + ResourceLoaded))
             return !rc::ld32(file + ResourceReading);
     }
-    return false;
-}
-
-// load_budget_ms: true when a piece of the serial part's loading waits for the next frame (the frame's loading work
-// has reached the budget and the piece was not held at the last barrier).
-bool holdPiece(bool& heldLast)
-{
-    if (s_loadBudgetUs && s_loadSpentUs >= s_loadBudgetUs && !heldLast)
-    {
-        heldLast = true;
-        return true;
-    }
-    heldLast = false;
     return false;
 }
 
@@ -270,7 +248,6 @@ void drain(win32::WinApplication* app, x86::CPU& cpu)
         phases::serial(part, now - mark);
         mark = now;
     };
-    s_loadSpentUs = 0;
     drainEvents(app, cpu);
     drainScenery(app, cpu);
     lap(phases::SerialEvents);
@@ -309,58 +286,49 @@ bool beforeQueuedFileCallbacks(win32::WinApplication* app, x86::CPU& cpu)
     return false;
 }
 
+// The deferred service and file callbacks (deferredFileCallbacks).
+static void deferredLoading(win32::WinApplication* app, x86::CPU& cpu);
+
 void deferredFileCallbacks(win32::WinApplication* app, x86::CPU& cpu)
+{
+    // An unfinished stepped section activation goes on first; while it is unfinished the service and the file
+    // callbacks wait (their loads would finish it at once).
+    streaming::continueSteps(app, cpu);
+    if (streaming::stepping())
+    {
+        if (s_serviceWaiting)
+            phases::loadHeld(phases::LoadService);
+        if (s_fileCallbacksWaiting)
+            phases::loadHeld(phases::LoadCallbacks);
+        return;
+    }
+    streaming::mainLoopLoading(true);
+    deferredLoading(app, cpu);
+    streaming::mainLoopLoading(false);
+}
+
+static void deferredLoading(win32::WinApplication* app, x86::CPU& cpu)
 {
     bool serviced = false;
     if (s_serviceWaiting && !cpu.terminate)
     {
-        if (holdPiece(s_serviceHeld))
-        {
-            phases::loadHeld(phases::LoadService);
-        }
-        else
-        {
-            // The whole service, as MainLoop calls it (no display call runs now, so nothing in it waits).
-            s_serviceWaiting = false;
-            const uint32_t start = pf::perf::now();
-            callGuest(app, cpu, &native::sub_6b68d0, cpu.ecx, {});
-            const uint32_t spent = pf::perf::now() - start;
-            loadingWork(spent);
-            phases::loadPiece(phases::LoadService, spent);
-            serviced = true;
-        }
+        // The whole service, as MainLoop calls it (no display call runs now, so nothing in it waits).
+        s_serviceWaiting = false;
+        const uint32_t start = pf::perf::now();
+        callGuest(app, cpu, &native::sub_6b68d0, cpu.ecx, {});
+        phases::loadPiece(phases::LoadService, pf::perf::now() - start);
+        serviced = true;
     }
     if (!s_fileCallbacksWaiting || cpu.terminate)
         return;
-    if (serviced)
-    {
-        // The service's own CheckQueuedFileCallbacks and StartQueuedFileReading have run the skipped call's work.
-        s_fileCallbacksWaiting = false;
-        s_callbacksHeld = false;
-        return;
-    }
-    if (holdPiece(s_callbacksHeld))
-    {
-        phases::loadHeld(phases::LoadCallbacks);
-        return;
-    }
     s_fileCallbacksWaiting = false;
+    // The service's own CheckQueuedFileCallbacks and StartQueuedFileReading have run the skipped call's work.
+    if (serviced)
+        return;
     // ServiceQueuedFiles: CheckQueuedFileCallbacks, then StartQueuedFileReading for the next queued file.
     const uint32_t start = pf::perf::now();
     callGuest(app, cpu, &sub_6b5f00, cpu.ecx, {});
-    const uint32_t spent = pf::perf::now() - start;
-    loadingWork(spent);
-    phases::loadPiece(phases::LoadCallbacks, spent);
-}
-
-void loadingWork(uint32_t microseconds)
-{
-    s_loadSpentUs += microseconds;
-}
-
-void configure()
-{
-    s_loadBudgetUs = uint32_t(std::max(0, std::min(50, pf::Config::getInt("load_budget_ms", 0)))) * 1000u;
+    phases::loadPiece(phases::LoadCallbacks, pf::perf::now() - start);
 }
 
 namespace
@@ -447,28 +415,45 @@ NFSC_AFTER_BARRIER(7bf630)
 // cars thrown out to make room that is already there): CarLoader::MakeSpaceInCarMemoryPool and MakeSpaceInPool
 // (TrackStreamer::HandleMemoryAllocation and MakeSpaceInPool are in streaming.cpp).
 // TrackStreamer::UnactivateSection unloads the chunks of a section the display call may be drawing (ActivateSection,
-// which loads them, is in streaming.cpp).
+// which loads them, is in streaming.cpp); below with the loading functions.
 NFSC_AFTER_BARRIER(7e3580)
 NFSC_AFTER_BARRIER(7e4700)
-NFSC_AFTER_BARRIER(7a2a20)
 // LoadChunks: every chunk load (scenery, solids, texture packs, lights...), also from ResourceFile's own service
-// without queued callbacks. UnloadChunks waits for rendering itself (0x732840).
-NFSC_AFTER_BARRIER(6ad8f0)
+// without queued callbacks (below). UnloadChunks waits for rendering itself (0x732840).
 // From the census: eModel::UnInit (also from AI and car code outside chunk unloads); the scenery hierarchy helper
 // 0x79f150 and eStreamPackLoader::UnloadStreamingEntry are below.
 NFSC_AFTER_BARRIER(55bf70)
 // From the race census: CAnimScene::UnBindToGame.
 NFSC_AFTER_BARRIER(45d830)
 // Scenery groups and the world's topology changed by race and career events (barriers, NIS world animations):
-// EnableBarrierSceneryGroup, RedoTopologyAndSceneryGroups and the per-section group refresh 0x7a2ed0.
-NFSC_AFTER_BARRIER(699d20)
-NFSC_AFTER_BARRIER(6a8ad0)
-NFSC_AFTER_BARRIER(7a2ed0)
-// UnloadResourceFile, World_Shutdown.
-NFSC_AFTER_BARRIER(6b7be0)
-NFSC_AFTER_BARRIER(7d9320)
+// EnableBarrierSceneryGroup, RedoTopologyAndSceneryGroups and the per-section group refresh 0x7a2ed0; UnloadResourceFile,
+// World_Shutdown: below.
 
 #undef NFSC_AFTER_BARRIER
+
+// After a running audio update and a running display call, and after the rest of an unfinished stepped section
+// activation: other chunk loads and unloads, resource file unloads, the world's shutdown and scenery group changes keep
+// their order with the section's chunk loads.
+#define NFSC_AFTER_LOADING(address)                                                             \
+    void sub_##address(win32::WinApplication* app, x86::CPU& cpu)                               \
+    {                                                                                           \
+        if (audioupdate::handOver(app, cpu, &sub_##address))                                    \
+            return;                                                                             \
+        audioupdate::barrier(app, cpu);                                                         \
+        display::barrier(app, cpu);                                                             \
+        streaming::finishSteps(app, cpu);                                                       \
+        sub_##address##_guest(app, cpu);                                                        \
+    }
+
+NFSC_AFTER_LOADING(7a2a20)
+NFSC_AFTER_LOADING(6ad8f0)
+NFSC_AFTER_LOADING(699d20)
+NFSC_AFTER_LOADING(6a8ad0)
+NFSC_AFTER_LOADING(7a2ed0)
+NFSC_AFTER_LOADING(6b7be0)
+NFSC_AFTER_LOADING(7d9320)
+
+#undef NFSC_AFTER_LOADING
 
 // The scenery hierarchy helper (thiscall: scenery override, scenery pack; ret 4): sets the low half of the override's
 // instance's flags word from the override and, when bit 0x800 changes on an instance with bit 0x800000, turns its
@@ -568,11 +553,7 @@ void sub_6b68d0(win32::WinApplication* app, x86::CPU& cpu)
         }
         // This call does the work of one left waiting.
         overlap::s_serviceWaiting = false;
-        overlap::s_serviceHeld = false;
     }
-    // load_budget_ms: queued file callbacks held over are this call's to run (or to leave for the barrier again).
-    if (mainLoopCall && overlap::s_loadBudgetUs)
-        overlap::s_fileCallbacksWaiting = false;
     if (rc::ld32(overlap::LoadCallbacks) || rc::ld32(overlap::NewLoadCallbacks))
     {
         audioupdate::barrier(app, cpu);
@@ -583,13 +564,17 @@ void sub_6b68d0(win32::WinApplication* app, x86::CPU& cpu)
     overlap::s_serviceCaller = rc::ld32(cpu.esp);
     overlap::s_mainLoopService = overlap::s_serviceCaller == overlap::MainLoopServiceLoading;
     const uint32_t start = pf::perf::now();
+    if (mainLoopCall)
+        streaming::mainLoopLoading(true);
     sub_6b68d0_guest(app, cpu);
+    if (mainLoopCall)
+        streaming::mainLoopLoading(false);
     phases::loading(pf::perf::now() - start);
     overlap::s_mainLoopService = outer;
     overlap::s_serviceCaller = outerCaller;
 }
 
-// FEManager::Update; MainLoop's call (display_overlap=4) starts a race frame's display call before it (the display
+// FEManager::Update; MainLoop's call starts a race frame's display call before it (the display
 // thread's front end layer then waits until this update has run), other frames' after it.
 void sub_5bb510(win32::WinApplication* app, x86::CPU& cpu)
 {
@@ -603,6 +588,7 @@ void sub_5bb510(win32::WinApplication* app, x86::CPU& cpu)
         const uint32_t callbacksStart = pf::perf::enabled() ? pf::perf::now() : 0;
         overlap::deferredFileCallbacks(app, cpu);
         streaming::deferredNonGameState(app, cpu);
+        streaming::endSteps();
         if (pf::perf::enabled())
             phases::serial(phases::SerialFileCallbacks, pf::perf::now() - callbacksStart);
     }
@@ -620,7 +606,7 @@ void sub_5bb510(win32::WinApplication* app, x86::CPU& cpu)
         return;
     }
     phases::serial(phases::SerialFrontEnd, pf::perf::now() - start);
-    display::startEarly(app, cpu, 4);
+    display::startEarly(app, cpu);
 }
 
 // FEngine::Render: on the display thread of a call that started before MainLoop's FEManager::Update, after that
@@ -651,6 +637,7 @@ void sub_5f9e40(win32::WinApplication* app, x86::CPU& cpu)
     app->releaseHeldContext(cpu);
     if (timed)
     {
+        phases::frontEndLock(acquired - start);
         pf::perf::overlap(pf::perf::OverlapHolds, 1);
         pf::perf::overlap(pf::perf::OverlapHoldUs, acquired - start);
         pf::perf::overlap(pf::perf::OverlapHeldUs, pf::perf::now() - acquired);
@@ -690,6 +677,8 @@ void sub_732840(win32::WinApplication* app, x86::CPU& cpu)
         return;
     audioupdate::barrier(app, cpu);
     display::barrier(app, cpu);
+    // What follows unloads or frees: after an unfinished stepped section activation.
+    streaming::finishSteps(app, cpu);
     cpu.esp += 4;
 }
 

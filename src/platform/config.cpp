@@ -71,6 +71,22 @@ bool readLine(FILE* file, char* line, int size, bool* tooLong)
     return true;
 }
 
+#ifdef NFSC_PLAYTEST
+// The keys the playtest build takes: player preferences and the settings not yet verified on the device
+// (docs/settings.md).
+const char* const Players[] = { "rear_touch", "front_touch", "audio_parallel", "event_query_lag" };
+
+bool forPlayers(const char* key)
+{
+    for (const char* name : Players)
+    {
+        if (strcmp(name, key) == 0)
+            return true;
+    }
+    return false;
+}
+#endif
+
 }
 
 void Config::load(const char* path)
@@ -109,6 +125,13 @@ void Config::load(const char* path)
                      MaxKey - 1, MaxValue - 1);
             continue;
         }
+#ifdef NFSC_PLAYTEST
+        if (!forPlayers(key))
+        {
+            logError("nfscvita.cfg: %s is not used by this build", key);
+            continue;
+        }
+#endif
         if (find(key))
         {
             logError("config line %d: %s repeated, first value kept", number, key);
@@ -122,7 +145,7 @@ void Config::load(const char* path)
         Entry& entry = s_entries[s_count++];
         strcpy(entry.key, key);
         strcpy(entry.value, value);
-        logInfo("config %s=%s", entry.key, entry.value);
+        logNote("nfscvita.cfg: %s=%s", entry.key, entry.value);
     }
     fclose(file);
 }

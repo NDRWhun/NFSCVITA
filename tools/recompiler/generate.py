@@ -220,7 +220,7 @@ NATIVE_OVERRIDES = [
     0x7a81b0,   # TrackStreamer::MakeSpaceInPool (src/nfsc/streaming.cpp: counted)
     0x7e3580,   # CarLoader::MakeSpaceInCarMemoryPool
     0x7e4700,   # CarLoader::MakeSpaceInPool
-    0x79e670,   # TrackStreamer::ActivateSection (src/nfsc/streaming.cpp: one per frame with section_activate_per_frame)
+    0x79e670,   # TrackStreamer::ActivateSection (src/nfsc/streaming.cpp: in steps from MainLoop's loading)
     0x7a2a20,   # TrackStreamer::UnactivateSection
     0x6ad8f0,   # LoadChunks (after the display overlap's barrier)
     0x759510,   # AcidEffect::AcidEffect

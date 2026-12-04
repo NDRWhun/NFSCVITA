@@ -256,6 +256,7 @@ void AudioDevice::run()
             levelFrames += m_grain;
             if (levelFrames >= m_rate * 5)
             {
+                const pf::LogDefer deferred;
                 pf::logInfo("audio: peak %u rms %.0f clipped %u over %u frames, %u buffers playing", peak,
                             std::sqrt(squares / (double(levelFrames) * s_channelCount)), clipped, levelFrames,
                             unsigned(playing));

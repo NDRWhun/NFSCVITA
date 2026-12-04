@@ -4,6 +4,7 @@
 #include <platform/time.h>
 #include <platform/watchdog.h>
 #include <psp2/io/fcntl.h>
+#include <psp2/io/stat.h>
 #include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/threadmgr.h>
 #include <atomic>
@@ -82,17 +83,25 @@ namespace
 const uint32_t StubFlags = 0x00010008;
 const uint32_t LibraryNid = 0x6DB9389B;
 const uint32_t DataAbort = 0, PrefetchAbort = 1, UndefinedInstruction = 2;
-const char* const FaultPath = "ur0:data/NFSCVITA_fault.txt";
+// The report beside the log, where players find it; it exists only after a crash. Until then the handle opened at start
+// is a work file (WorkPath, empty) that the handler renames to FaultPath once the report is in it and committed, so
+// the report never depends on opening a file inside the handler, and a rename that fails still leaves it on the card
+// (start() moves it then). After a crash FaultPath itself is opened at start, and later reports are appended to it.
+const char* const FaultPath = "ux0:data/NFSCVITA/crash.txt";
+const char* const WorkPath = "ux0:data/NFSCVITA/.crash.tmp";
 // Words above the faulting thread's sp searched for addresses in our code.
 const uint32_t StackWords = 512;
 const int StackCodes = 32;
 
 enum State { Idle, Writing, Done };
 
+bool s_on = false;
 std::atomic<int> s_owner{0};
 std::atomic<int> s_state{Idle};
 std::atomic<GuestReporter> s_guest{nullptr};
 SceUID s_file = -1;
+// s_file is the work file: renamed to FaultPath after the report.
+bool s_workFile = false;
 // Our module's code: runtime start and size, and runtime minus ELF address.
 uint32_t s_textStart = 0, s_textSize = 0, s_elfOffset = 0;
 
@@ -155,7 +164,9 @@ void format(const KuKernelExceptionContext* context, int self)
     s_info.size = sizeof(s_info);
     const bool info = sceKernelGetThreadInfo(self, &s_info) >= 0;
     s_info.name[sizeof(s_info.name) - 1] = 0;
-    s_text->append("[fatal] fault: %s on host thread 0x%x '%s' (priority %d, core %d) at %u ms, %u frames presented",
+    s_text->append("[fatal] fault: %s", logSession());
+    newLine();
+    s_text->append("%s on host thread 0x%x '%s' (priority %d, core %d) at %u ms, %u frames presented",
                    type < 3 ? s_kinds[type] : "unknown exception", unsigned(self), info ? s_info.name : "?",
                    info ? s_info.currentPriority : -1, info ? s_info.currentCpuId : -1, unsigned(ticksMs()),
                    unsigned(watchdog::g_frames.load(std::memory_order_relaxed)));
@@ -229,18 +240,34 @@ void releaseAll()
     kuKernelReleaseExceptionHandler(UndefinedInstruction);
 }
 
-// Appends the report to the pre-opened fault file and commits it, copies it to the log (raw write, no log mutex),
-// then removes the handlers: the thread returns to the faulting instruction, faults again and the system handles
-// that as it does without the handler.
+// Appends the report to the pre-opened file and commits it (a work file is then renamed to the crash report), copies
+// it to the log (raw write, no log mutex), then removes the handlers: the thread returns to the faulting instruction,
+// faults again and the system handles that as it does without the handler.
 void finish()
 {
     const int length = int(s_text->length());
+    bool atReport = false, inWork = false;
     if (s_file >= 0)
     {
         sceIoWrite(s_file, s_report, SceSize(length));
         sceIoSyncByFd(s_file, 0);
+        atReport = !s_workFile;
+        if (s_workFile)
+        {
+            sceIoClose(s_file);
+            s_file = -1;
+            s_workFile = false;
+            atReport = sceIoRename(WorkPath, FaultPath) >= 0;
+            inWork = !atReport;
+        }
     }
     logWriteRaw(s_report, length);
+    static const char Note[] = "[note] crash report written to ux0:data/NFSCVITA/crash.txt\n";
+    static const char WorkNote[] = "[note] crash report written to ux0:data/NFSCVITA/.crash.tmp\n";
+    if (atReport)
+        logWriteRaw(Note, int(sizeof(Note)) - 1);
+    else if (inWork)
+        logWriteRaw(WorkNote, int(sizeof(WorkNote)) - 1);
     logSyncRaw();
     releaseAll();
     s_state.store(Done, std::memory_order_release);
@@ -271,6 +298,71 @@ void onFault(KuKernelExceptionContext* context)
     finish();
 }
 
+// Size of a file, -1 when it does not exist.
+SceOff fileSize(const char* path)
+{
+    SceIoStat stat;
+    memset(&stat, 0, sizeof(stat));
+    return sceIoGetstat(path, &stat) >= 0 ? stat.st_size : -1;
+}
+
+// Appends the whole of the file at from to the file at to (created when missing), through s_report (unused before a
+// fault). True when all of it was written.
+bool appendFile(const char* from, const char* to)
+{
+    const SceUID in = sceIoOpen(from, SCE_O_RDONLY, 0);
+    if (in < 0)
+        return false;
+    const SceUID out = sceIoOpen(to, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0666);
+    bool ok = out >= 0;
+    while (ok)
+    {
+        const int read = sceIoRead(in, s_report, sizeof(s_report));
+        if (read <= 0)
+        {
+            ok = read == 0;
+            break;
+        }
+        ok = sceIoWrite(out, s_report, SceSize(read)) == read;
+    }
+    if (out >= 0)
+    {
+        if (ok)
+            ok = sceIoSyncByFd(out, 0) >= 0;
+        sceIoClose(out);
+    }
+    sceIoClose(in);
+    return ok;
+}
+
+// Start: a report a crash left in the work file (its rename did not happen) goes to the crash report: renamed to it when
+// there is none, else appended to it. Then the work file is emptied (removed when the crash report is used, else
+// opened empty), except when that report could not be moved: it then stays for the next start, and this session's
+// reports go to the crash report. A non-empty crash report is opened for appending; an empty one (from an earlier
+// build) is removed.
+void openReportFile()
+{
+    bool keepWork = false;
+    if (fileSize(WorkPath) > 0)
+    {
+        const bool renamed = fileSize(FaultPath) < 0 && sceIoRename(WorkPath, FaultPath) >= 0;
+        keepWork = !renamed && !appendFile(WorkPath, FaultPath);
+    }
+    const SceOff report = fileSize(FaultPath);
+    if (report > 0 || keepWork)
+    {
+        if (!keepWork)
+            sceIoRemove(WorkPath);
+        s_file = sceIoOpen(FaultPath, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0666);
+        s_workFile = false;
+        return;
+    }
+    if (report == 0)
+        sceIoRemove(FaultPath);
+    s_file = sceIoOpen(WorkPath, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
+    s_workFile = s_file >= 0;
+}
+
 // fault_test: 10 s after the first race frame.
 uint32_t s_raceMs = 0;
 volatile uintptr_t s_badAddress = 0x10;
@@ -280,14 +372,7 @@ volatile uintptr_t s_badCall = 0x8;
 
 void start()
 {
-    // fault_test runs only with the handler on.
-    const int test = Config::getInt("fault_test", 0);
-    if (!Config::getBool("fault_handler", false))
-    {
-        if (test)
-            logInfo("fault_test=%d ignored: fault_handler is off", test);
-        return;
-    }
+    const int test = Config::devInt("fault_test", 0);
     SceKernelMemBlockInfo block;
     memset(&block, 0, sizeof(block));
     block.size = sizeof(block);
@@ -301,13 +386,10 @@ void start()
     const volatile uint32_t* stub = reinterpret_cast<const volatile uint32_t*>(
         reinterpret_cast<uintptr_t>(&kuKernelRegisterExceptionHandler) & ~uintptr_t(1));
     const uint32_t words[3] = { stub[0], stub[1], stub[2] };
+    // Without the plugin (optional) the start-up note says crash reports are off.
     if (words[0] == StubFlags && words[1] == LibraryNid)
-    {
-        logError("fault handler: unavailable, the kubridge plugin is not loaded (ur0:tai/kubridge.skprx under *KERNEL "
-                 "in ur0:tai/config.txt)");
         return;
-    }
-    s_file = sceIoOpen(FaultPath, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0666);
+    openReportFile();
     const uint32_t types[3] = { DataAbort, PrefetchAbort, UndefinedInstruction };
     for (int i = 0; i < 3; ++i)
     {
@@ -325,6 +407,7 @@ void start()
             return;
         }
     }
+    s_on = true;
     g_test = test;
     logInfo("fault handler: on (kubridge) for data aborts, prefetch aborts and undefined instructions; the faulting "
             "thread writes the report to %s%s and the log; our code 0x%08x-0x%08x, ELF = address - 0x%08x "
@@ -336,6 +419,11 @@ void start()
         logInfo("fault_test=%d: a %s on the game thread 10 s after the first race frame", g_test,
                 g_test == 2 ? "undefined instruction" : g_test == 3 ? "prefetch abort (call to 0x8)"
                                                                     : "data abort (store to 0x10)");
+}
+
+bool on()
+{
+    return s_on;
 }
 
 void setGuestReporter(GuestReporter reporter)

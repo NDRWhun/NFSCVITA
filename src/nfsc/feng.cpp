@@ -108,7 +108,7 @@ uint32_t s_shadowCompared = 0, s_shadowDiffer = 0;
 bool shadowOn()
 {
     if (s_shadow < 0)
-        s_shadow = pf::Config::getBool("shadow_feng", false) ? 1 : 0;
+        s_shadow = pf::Config::devBool("shadow_feng", false) ? 1 : 0;
     return s_shadow != 0 && !s_shadowRunning;
 }
 

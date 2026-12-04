@@ -1388,7 +1388,6 @@ private:
     // Recording
     render::Frame*          m_frame = nullptr;
     bool                    m_sceneOpen = false;    // m_frame's last scene is the current target
-    uint32_t                m_vblanks;
     bool                    m_frameFull = false;
     Stream*                 m_stream = nullptr;
     bool                    m_stateDirty = true;    // changed while no frame recorded: sent whole before a draw

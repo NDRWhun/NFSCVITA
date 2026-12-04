@@ -262,12 +262,12 @@ void configure()
     info.size = sizeof(info);
     if (sceKernelGetMemBlockInfoByAddr(reinterpret_cast<void*>(&configure), &info) >= 0)
         s_elfOffset = caller(info.mappedBase) - 0x81000000u;
-    s_reserveKb = uint32_t(std::min(std::max(Config::getInt("host_heap_reserve", 0), 0), 4096));
+    s_reserveKb = uint32_t(std::min(std::max(Config::devInt("host_heap_reserve", 0), 0), 4096));
     if (s_reserveKb)
         s_reserve.store(__real_malloc(s_reserveKb * 1024));
-    s_ownerLines = std::min(std::max(Config::getInt("heap_owners_lines", 10), 1), 24);
-    s_ownerMinBytes = size_t(std::min(std::max(Config::getInt("heap_owners_min", 256), 0), 1 << 20));
-    if (Config::getBool("heap_owners", false))
+    s_ownerLines = std::min(std::max(Config::devInt("heap_owners_lines", 10), 1), 24);
+    s_ownerMinBytes = size_t(std::min(std::max(Config::devInt("heap_owners_min", 256), 0), 1 << 20));
+    if (Config::devBool("heap_owners", false))
     {
         s_lock = new (s_lockStorage) LwMutex("hostheap");
         s_owners = true;

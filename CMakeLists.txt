@@ -39,9 +39,20 @@ endif()
 
 set(VITA_APP_NAME "NFSCVITA")
 set(VITA_TITLEID  "NFSCVITA0")
-set(VITA_VERSION  "00.01")
+# Playtest build: no benchmarks, timing log, census, comparisons or start-up self-tests; nfscvita.cfg only takes the
+# keys players may set. Runtime code only: the generated game code and its PGO profile stay the same.
+option(NFSC_PLAYTEST "Playtest build" OFF)
+if(NFSC_PLAYTEST)
+  set(VITA_VERSION      "00.90")
+  set(NFSC_VERSION_TEXT "Playtest 0.9")
+  set(NFSC_VPK_NAME     "NFSCVITA-0.9.vpk")
+else()
+  set(VITA_VERSION      "00.01")
+  set(NFSC_VERSION_TEXT "v${VITA_VERSION}")
+  set(NFSC_VPK_NAME     "NFSCVITA.vpk")
+endif()
 
-option(NFSC_LOG_DEBUG        "Verbose runtime logging" OFF)
+option(NFSC_LOG_DEBUG       "Verbose runtime logging" OFF)
 option(NFSC_ASSERT_SOFT      "Log failed assertions instead of trapping" OFF)
 option(NFSC_RENDER_CHECK     "Compare native renderer calls with the translated code's (not for timing)" OFF)
 set(NFSC_GUEST_HEAP_MIB "232" CACHE STRING "Guest heap, thread stacks and shim buffers in MiB")
@@ -98,6 +109,12 @@ endif()
 if(NFSC_RENDER_CHECK)
   list(APPEND NFSC_RUNTIME_DEFINES NFSC_RENDER_CHECK=1)
 endif()
+if(NFSC_PLAYTEST)
+  if(NFSC_PGO_GENERATE OR NFSC_RENDER_CHECK OR NFSC_CENSUS_ACCESS)
+    message(FATAL_ERROR "NFSC_PLAYTEST excludes NFSC_PGO_GENERATE, NFSC_RENDER_CHECK and NFSC_CENSUS_ACCESS")
+  endif()
+  list(APPEND NFSC_RUNTIME_DEFINES NFSC_PLAYTEST)
+endif()
 
 set(NFSC_GENERATED_DIR "${CMAKE_SOURCE_DIR}/src/nfsc/generated" CACHE PATH "Generated game code (tools/generate.ps1)")
 set(NFSC_INCLUDES
@@ -106,12 +123,22 @@ set(NFSC_INCLUDES
   ${NFSC_GENERATED_DIR}
 )
 
+# Version and build id (nfsc_build.h) for the log's first line and the crash and freeze reports, written at every
+# build by cmake/buildid.cmake; runtime only.
+set(NFSC_BUILD_ID_DIR "${CMAKE_BINARY_DIR}/generated/build")
+add_custom_target(nfsc_build_id
+  COMMAND ${CMAKE_COMMAND} "-DREPO=${CMAKE_SOURCE_DIR}" "-DOUT=${NFSC_BUILD_ID_DIR}/nfsc_build.h"
+          "-DVERSION=${VITA_VERSION}" "-DVERSION_TEXT=${NFSC_VERSION_TEXT}" -P "${CMAKE_SOURCE_DIR}/cmake/buildid.cmake"
+  BYPRODUCTS "${NFSC_BUILD_ID_DIR}/nfsc_build.h"
+  VERBATIM)
+
 # Compiles the runtime sources that do not need the generated game code; no VPK (CI without game binaries).
 if(NFSC_RUNTIME_CHECK)
   add_library(nfsc_runtime_check OBJECT ${NFSC_STANDALONE_SOURCES} ${NFSC_SHADER_SOURCES} ${NFSC_ASSET_SOURCES})
   target_compile_options(nfsc_runtime_check PRIVATE ${NFSC_COMMON_FLAGS} -O3 -Werror)
   target_compile_definitions(nfsc_runtime_check PRIVATE ${NFSC_RUNTIME_DEFINES})
-  target_include_directories(nfsc_runtime_check PRIVATE ${NFSC_INCLUDES})
+  target_include_directories(nfsc_runtime_check PRIVATE ${NFSC_INCLUDES} ${NFSC_BUILD_ID_DIR})
+  add_dependencies(nfsc_runtime_check nfsc_build_id)
   return()
 endif()
 
@@ -148,13 +175,15 @@ target_include_directories(nfsc_game PRIVATE ${NFSC_INCLUDES})
 add_library(nfsc_runtime OBJECT ${NFSC_RUNTIME_SOURCES} ${NFSC_SHADER_SOURCES} ${NFSC_ASSET_SOURCES})
 target_compile_options(nfsc_runtime PRIVATE ${NFSC_COMMON_FLAGS} -O3 ${NFSC_CLANG_FLAGS} ${NFSC_GCC_FLAGS})
 target_compile_definitions(nfsc_runtime PRIVATE ${NFSC_RUNTIME_DEFINES})
-target_include_directories(nfsc_runtime PRIVATE ${NFSC_INCLUDES})
+target_include_directories(nfsc_runtime PRIVATE ${NFSC_INCLUDES} ${NFSC_BUILD_ID_DIR})
+add_dependencies(nfsc_runtime nfsc_build_id)
 
 add_executable(NFSCVITA.elf src/nfsc/main.cpp ${NFSC_CLANG_SOURCES} ${NFSC_GCC_SOURCES}
                $<TARGET_OBJECTS:nfsc_game> $<TARGET_OBJECTS:nfsc_runtime>)
 target_compile_options(NFSCVITA.elf PRIVATE ${NFSC_COMMON_FLAGS} -O2 ${NFSC_CLANG_FLAGS} ${NFSC_GCC_FLAGS})
 target_compile_definitions(NFSCVITA.elf PRIVATE ${NFSC_RUNTIME_DEFINES})
-target_include_directories(NFSCVITA.elf PRIVATE ${NFSC_INCLUDES})
+target_include_directories(NFSCVITA.elf PRIVATE ${NFSC_INCLUDES} ${NFSC_BUILD_ID_DIR})
+add_dependencies(NFSCVITA.elf nfsc_build_id)
 # Nothing references the main thread's stack size; keep it from being collected so the loader sees it.
 target_link_options(NFSCVITA.elf PRIVATE -Wl,--gc-sections -Wl,--undefined=sceUserMainThreadStackSize)
 # Host heap allocations go through src/platform/hostheap.cpp (failure lines, the reserve, heap_owners).
@@ -195,7 +224,7 @@ configure_file(
   ${CMAKE_BINARY_DIR}/generated/livearea/template.xml
   @ONLY)
 
-vita_create_vpk(NFSCVITA.vpk ${VITA_TITLEID} NFSCVITA.self
+vita_create_vpk(${NFSC_VPK_NAME} ${VITA_TITLEID} NFSCVITA.self
   VERSION ${VITA_VERSION}
   NAME ${VITA_APP_NAME}
   FILE ${CMAKE_SOURCE_DIR}/sce_sys/icon0.png sce_sys/icon0.png

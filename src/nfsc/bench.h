@@ -13,6 +13,24 @@ namespace x86 { struct CPU; }
 
 namespace nfsc { namespace bench {
 
+// Per-frame values the summary reports while measuring; one writing thread per series.
+enum Series
+{
+    SeriesDisplay,      // display thread: one display call, microseconds
+    SeriesGame,         // game thread: one MainLoop frame without its waits for the display call, microseconds
+    SeriesSimSteps,     // game thread: the sim's world update events of one frame (one per sim frame, any steps)
+    SeriesGpu,          // display callback: GPU time of one frame (perf::gpuBusy), microseconds
+    SeriesCount
+};
+
+#ifdef NFSC_PLAYTEST
+// The playtest build has no benchmarks (bench.cpp is not built).
+inline void configure() {}
+inline void seedRandom() {}
+inline void frame() {}
+inline void humanUpdate(win32::WinApplication*, x86::CPU&) {}
+inline void sample(Series, uint32_t) {}
+#else
 // Main thread, before guest code runs: reads the settings and sets the game's skip-front-end options.
 void configure();
 
@@ -27,16 +45,8 @@ void frame();
 // target and resets the car when it is stuck.
 void humanUpdate(win32::WinApplication* app, x86::CPU& cpu);
 
-// Per-frame values the summary reports while measuring; one writing thread per series.
-enum Series
-{
-    SeriesDisplay,      // display thread: one display call, microseconds
-    SeriesGame,         // game thread: one MainLoop frame without its waits for the display call, microseconds
-    SeriesSimSteps,     // game thread: the sim's world update events of one frame (one per sim frame, any steps)
-    SeriesGpu,          // display callback: GPU time of one frame (perf::gpuBusy), microseconds
-    SeriesCount
-};
 void sample(Series series, uint32_t value);
+#endif
 
 }}
 

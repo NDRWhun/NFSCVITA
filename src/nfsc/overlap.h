@@ -1,8 +1,8 @@
 #ifndef NFSC_OVERLAP_H_
 #define NFSC_OVERLAP_H_
 
-// What a display call running beside the game thread (display_overlap) needs from the rest of the port: work that
-// waits for the barrier, and per-call state of the display thread.
+// What a display call running beside the game thread needs from the rest of the port: work that waits for the
+// barrier, and per-call state of the display thread.
 
 #include <lib/winapp.h>
 
@@ -30,13 +30,9 @@ void immediateFrees(int pool);
 // instead: the callbacks are skipped and run at the frame's barrier.
 bool beforeQueuedFileCallbacks(win32::WinApplication* app, x86::CPU& cpu);
 // Game thread at MainLoop's barrier before FEManager::Update: MainLoop's resource service left for it, then the queued
-// file callbacks skipped this frame; with load_budget_ms either may be held over to the next frame.
+// file callbacks skipped this frame; while a stepped section activation is unfinished both wait for the next frame.
 void deferredFileCallbacks(win32::WinApplication* app, x86::CPU& cpu);
-// Game thread: loading work of the frame's serial part (load_budget_ms counts it from the frame's barrier).
-void loadingWork(uint32_t microseconds);
 
-// Reads load_budget_ms.
-void configure();
 // True on a thread other than the display thread while it changes an effect under the effects lock.
 bool insideEffectChange(const x86::CPU& cpu);
 

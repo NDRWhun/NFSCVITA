@@ -142,6 +142,13 @@ set(NFSC_GENERATED_HEADER_SOURCES
   src/nfsc/census.cpp
 )
 
+# The playtest build has no benchmarks, census or start-up self-tests (their headers give it empty stand-ins).
+if(NFSC_PLAYTEST)
+  list(REMOVE_ITEM NFSC_PLATFORM_SOURCES src/platform/mmx_selftest.cpp src/platform/fpu_selftest.cpp)
+  list(REMOVE_ITEM NFSC_GAME_PORT_SOURCES src/nfsc/bench.cpp)
+  list(REMOVE_ITEM NFSC_GENERATED_HEADER_SOURCES src/nfsc/census.cpp)
+endif()
+
 # Runtime sources that build without the generated code (the CI runtime check).
 set(NFSC_STANDALONE_SOURCES
   ${NFSC_PLATFORM_SOURCES}

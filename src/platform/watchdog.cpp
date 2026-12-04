@@ -4,6 +4,7 @@
 #include <platform/log.h>
 #include <platform/sync.h>
 #include <platform/time.h>
+#include <nfsc_build.h>
 #include <psp2/display.h>
 #include <psp2/io/fcntl.h>
 #include <psp2/kernel/sysmem.h>
@@ -29,7 +30,8 @@ std::atomic<Reporter> s_reporter{nullptr};
 std::atomic<StallProbe> s_stallProbe{nullptr};
 // Beats in a row without a frame (watchdog thread).
 uint32_t s_stalledBeats = 0;
-uint32_t s_limitMs = 5000;
+// A stall this long gets a report.
+const uint32_t LimitMs = 5000;
 // CPU time is sampled twice this far apart to show which threads run.
 const uint32_t SampleMs = 500;
 // A stall still going on this long after the first report gets a second one.
@@ -38,6 +40,9 @@ const uint32_t SecondReportMs = 30000;
 // The watchdog file, on the internal storage so that it does not depend on the memory card: its first BeatBytes
 // hold the heartbeat lines, rewritten every second; reports follow.
 const char* const WatchPath = "ur0:data/NFSCVITA_watchdog.txt";
+// Each report is also added to this file beside the log at its end, where players find it, by the writer thread
+// (flushReport; not while a log write is stuck: the memory card is then what hangs).
+const char* const FreezePath = "ux0:data/NFSCVITA/freeze.txt";
 // 8192 with watchdog_detail, for the thread states in every beat.
 const uint32_t MaxBeatBytes = 8192;
 uint32_t s_beatBytes = 4096;
@@ -52,12 +57,16 @@ uint64_t s_beatUs = 0;
 std::atomic<const char*> s_watchStep{"starting"};
 std::atomic<uint32_t> s_watchStepMs{0};
 std::atomic<uint32_t> s_beatDoneMs{0};
-// watchdog_screen: no heartbeat for this long puts the thread states on the display, once a second.
+// The watchdog screen: no heartbeat for this long puts the thread states on the display, once a second.
 const uint32_t ScreenAfterMs = 3000;
 // watchdog_detail: the screen buffer is taken at start, the screen is shown before the thread queries and kept on
 // the display (the game's frames are not shown) while the heartbeat is missing, and every heartbeat lists every
 // thread's state and the file calls finished since the previous beat.
+#ifdef NFSC_PLAYTEST
+constexpr bool s_detail = false;
+#else
 bool s_detail = false;
+#endif
 std::atomic<bool> s_screenUp{false};
 // File calls finished (FileCall), and when the last write and the last read ended.
 std::atomic<uint32_t> s_callsDone{0};
@@ -292,19 +301,62 @@ void heartbeat(uint32_t beat, uint32_t frames, uint32_t sinceFrameMs)
     watchStep("after the heartbeat");
 }
 
-// Sends the report gathered so far to the log file, unless a log write is stuck.
-void flushReport()
+// The memory card writes of the text gathered in s_report (the log, and for a report the freeze file) are made by a
+// thread of their own, so that a card that hangs (a stuck open, read or write on ux0) never holds up the watchdog
+// thread: it hands the text over only while the writer is idle, and never waits for it.
+enum WriterState { WriterIdle, WriterBusy };
+std::atomic<int> s_writerState{WriterIdle};
+Semaphore* s_writerWake = nullptr;
+char s_handoff[sizeof(s_report)];
+size_t s_handoffLength = 0;
+bool s_handoffFreeze = false;
+
+int writerRun(void*)
+{
+    for (;;)
+    {
+        s_writerWake->wait();
+        logWriteRaw(s_handoff, int(s_handoffLength));
+        if (s_handoffFreeze)
+        {
+            bool written = false;
+            {
+                const FileCall call("freeze report");
+                const SceUID file = sceIoOpen(FreezePath, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0666);
+                if (file >= 0)
+                {
+                    written = sceIoWrite(file, s_handoff, SceSize(s_handoffLength)) == int(s_handoffLength);
+                    sceIoClose(file);
+                }
+            }
+            static const char Note[] = "[note] freeze report written to ux0:data/NFSCVITA/freeze.txt\n";
+            if (written)
+                logWriteRaw(Note, int(sizeof(Note)) - 1);
+        }
+        logSyncRaw();
+        s_writerState.store(WriterIdle, std::memory_order_release);
+    }
+    return 0;
+}
+
+// Hands the text gathered so far to the writer thread for the log file and, for a report (freeze), the freeze file;
+// it stays in the watchdog file only while a log write is stuck or the writer is still busy with earlier text.
+void flushReport(bool freeze)
 {
     if (!s_reportLength)
         return;
+    int idle = WriterIdle;
     if (logWriteStuck())
-    {
         line("watchdog: a log file write is stuck, the report is in %s only", WatchPath);
-    }
+    else if (!s_writerWake || !s_writerState.compare_exchange_strong(idle, WriterBusy, std::memory_order_acq_rel))
+        line("watchdog: the memory card writes of the previous report are not done, this one is in %s only", WatchPath);
     else
     {
-        logWriteRaw(s_report, int(s_reportLength));
-        logSyncRaw();
+        // With its terminating NUL (logWriteRaw).
+        memcpy(s_handoff, s_report, s_reportLength + 1);
+        s_handoffLength = s_reportLength;
+        s_handoffFreeze = freeze;
+        s_writerWake->post();
     }
     s_reportLength = 0;
     s_report[0] = 0;
@@ -504,8 +556,9 @@ void paintScreen(uint32_t sinceBeatMs, uint32_t paint)
     const uint32_t now = ticksMs();
     {
         Text text(s_text, sizeof(s_text));
-        text.append("NFSCVITA watchdog screen, paint %u at %u ms: no heartbeat for %u ms; %u frames", unsigned(paint),
-                    unsigned(now), unsigned(sinceBeatMs), unsigned(g_frames.load(std::memory_order_relaxed)));
+        text.append("NFSCVITA %s (%s, build %s) watchdog screen, paint %u at %u ms: no heartbeat for %u ms; %u frames",
+                    NFSC_VERSION_TEXT, NFSC_VERSION, NFSC_BUILD_ID, unsigned(paint), unsigned(now),
+                    unsigned(sinceBeatMs), unsigned(g_frames.load(std::memory_order_relaxed)));
         drawText(row++, text.text());
     }
     {
@@ -591,6 +644,7 @@ void heldLock(const LockState& lock, void*)
 
 void report(uint32_t stalledMs, uint32_t frames)
 {
+    line("watchdog: %s; report at %u ms", logSession(), unsigned(ticksMs()));
     line("watchdog: no frame from the game thread for %u ms (%u frames so far); thread states follow",
          unsigned(stalledMs), unsigned(frames));
     const uint32_t now = ticksMs();
@@ -641,14 +695,14 @@ void report(uint32_t stalledMs, uint32_t frames)
     line("watchdog: end of report");
     if (s_watchFile >= 0)
         sceIoSyncByFd(s_watchFile, 0);
-    flushReport();
+    flushReport(true);
 }
 
 int run(void*)
 {
     uint32_t lastFrames = 0;
     uint64_t lastChange = ticksUs();
-    // Reports made in the current stall: the first after s_limitMs, a second SecondReportMs later.
+    // Reports made in the current stall: the first after LimitMs, a second SecondReportMs later.
     int reports = 0;
     for (uint32_t beat = 1;; ++beat)
     {
@@ -663,8 +717,9 @@ int run(void*)
         {
             if (reports)
             {
+                // To the log only: the freeze file gets reports alone.
                 line("watchdog: the game thread presents frames again after %u ms", unsigned(stalledMs));
-                flushReport();
+                flushReport(false);
             }
             lastFrames = frames;
             lastChange = now;
@@ -672,7 +727,7 @@ int run(void*)
             continue;
         }
         // Start-up loads before the first frame are not watched.
-        if (frames == 0 || reports >= 2 || stalledMs < s_limitMs + (reports ? SecondReportMs : 0))
+        if (frames == 0 || reports >= 2 || stalledMs < LimitMs + (reports ? SecondReportMs : 0))
             continue;
         ++reports;
         watchStep("stall report");
@@ -897,11 +952,10 @@ bool screenShown()
 void start()
 {
     addThread(sceKernelGetThreadId());
-    if (!Config::getBool("watchdog", true))
-        return;
-    s_limitMs = uint32_t(std::max(Config::getInt("watchdog_seconds", 5), 2)) * 1000;
+#ifndef NFSC_PLAYTEST
     s_detail = Config::getBool("watchdog_detail", false);
     g_crumbs = Config::getBool("watchdog_crumbs", false);
+#endif
     s_beatBytes = s_detail || g_crumbs ? MaxBeatBytes : 4096;
     s_watchOffset = s_beatBytes;
     s_watchFile = sceIoOpen(WatchPath, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
@@ -909,10 +963,14 @@ void start()
         logError("watchdog: %s not opened (0x%08x), heartbeat and reports go to the log only", WatchPath,
                  unsigned(s_watchFile));
     heartbeat(0, 0, 0);
-    // Lives until the process exits.
+    // These live until the process exits.
+    s_writerWake = new Semaphore("watchdog_write", 0);
+    Thread* writer = new Thread("watchdog_write", &writerRun, nullptr, Thread::PriorityHigh, 16 * 1024,
+                                Thread::CpuAll);
+    writer->start();
     Thread* thread = new Thread("watchdog", &run, nullptr, Thread::PriorityHigh, 64 * 1024, Thread::CpuAll);
     thread->start();
-    const bool screen = s_watchFile >= 0 && Config::getBool("watchdog_screen", true);
+    const bool screen = s_watchFile >= 0;
     if (screen && s_detail && !screenBuffer())
         logError("watchdog: no memory for the watchdog screen (watchdog_detail)");
     if (screen)
@@ -922,7 +980,7 @@ void start()
         painter->start();
     }
     logInfo("watchdog: on, report after %u s without a frame; heartbeat every second and reports also in %s%s%s",
-            unsigned(s_limitMs / 1000), WatchPath,
+            unsigned(LimitMs / 1000), WatchPath,
             screen ? "; thread states on the screen after 3 s without a heartbeat" : "",
             s_detail ? "; detail: thread states and file calls in every beat, the screen kept on the display" : "");
 }

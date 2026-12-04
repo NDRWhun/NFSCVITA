@@ -45,7 +45,7 @@ enum Holder
     HolderCount
 };
 
-// Display calls running beside the game thread (display_overlap): counts and microsecond sums per log line.
+// Display calls running beside the game thread: counts and microsecond sums per log line.
 enum Overlap
 {
     OverlapCalls,           // overlapped display calls started
@@ -102,7 +102,12 @@ extern std::atomic<int> g_lockHolder;
 
 // Main thread, before any other thread starts: sets the switch and logs start-up facts.
 void init(bool enabled);
+#ifdef NFSC_PLAYTEST
+// The playtest build has no timing log.
+constexpr bool enabled() { return false; }
+#else
 inline bool enabled() { return g_enabled; }
+#endif
 // Host thread id of the calling thread.
 int currentThread();
 // The thread holding the execution lock names the reason of its next release (read and reset by the release);
@@ -136,8 +141,7 @@ void add(Counter counter, uint32_t microseconds);
 enum ListWait
 {
     ListNoWait,         // the helpers' ranges were done when the render thread had recorded its own
-    ListWaited,         // it waited for them
-    ListRaised          // it waited and raised a lowered helper (gxm_list_priority) for the wait
+    ListWaited          // it waited for them
 };
 // Render thread, per frame recorded into command lists: the ranges each recorder took (the render thread first) and
 // its wait for the helpers after its own ranges.
@@ -246,6 +250,11 @@ enum FrameMoment
 void frameMoment(uint32_t frame, FrameMoment moment);
 // Display thread: an event query waited for the GPU to finish the frame, from startUs to endUs (now() times).
 void queryWait(uint32_t frame, uint32_t startUs, uint32_t endUs);
+// Display thread: the latest render start after its submit of the frames its event queries waited for, since the
+// last call (microseconds).
+uint32_t takeQueryRenderLate();
+// Any thread: the frames presented more than 50 ms after the previous one since the last call.
+uint32_t takePresentsOver50();
 // An event query found its frame finished without waiting.
 void queryDone();
 // Any thread: a GPU memory block of the heap or pool named (a string that lives on) took this long to allocate and

@@ -41,6 +41,8 @@ void sub_4778b0_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_477b80_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_477c10_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_476d70_guest(win32::WinApplication* app, x86::CPU& cpu);
+void sub_476b20_guest(win32::WinApplication* app, x86::CPU& cpu);
+void sub_477230_guest(win32::WinApplication* app, x86::CPU& cpu);
 
 namespace
 {
@@ -527,6 +529,50 @@ void sub_477c10(win32::WinApplication* app, x86::CPU& cpu)
 {
     const AllocatorGuard guard(s_slotPoolLock, app, cpu);
     sub_477c10_guest(app, cpu);
+}
+
+// bWareMalloc(size, name, ...): the block is tracked with the guest code that asked for it.
+void sub_476b20(win32::WinApplication* app, x86::CPU& cpu)
+{
+    if (!census::g_tracking)
+    {
+        sub_476b20_guest(app, cpu);
+        return;
+    }
+    const x86::reg32 size = rc::ld32(cpu.esp + 4);
+    const x86::reg32 name = rc::ld32(cpu.esp + 8);
+    const x86::reg32 site = rc::ld32(cpu.esp);
+    sub_476b20_guest(app, cpu);
+    if (cpu.eax)
+        census::allocated(census::HeapBlock, cpu.eax, size, site, name);
+}
+
+// bMalloc(size, flags): its block is tracked with bMalloc's caller instead.
+void sub_477230(win32::WinApplication* app, x86::CPU& cpu)
+{
+    if (!census::g_tracking)
+    {
+        sub_477230_guest(app, cpu);
+        return;
+    }
+    const x86::reg32 size = rc::ld32(cpu.esp + 4);
+    const x86::reg32 site = rc::ld32(cpu.esp);
+    sub_477230_guest(app, cpu);
+    if (cpu.eax)
+        census::allocated(census::HeapBlock, cpu.eax, size, site, 0);
+}
+
+// bFree(block): waits for the barrier while a display call runs beside the game thread.
+void sub_476d70(win32::WinApplication* app, x86::CPU& cpu)
+{
+    if (census::g_tracking)
+        census::released(census::HeapBlock, rc::ld32(cpu.esp + 4));
+    if (overlap::deferHeapFree(rc::ld32(cpu.esp + 4), cpu))
+    {
+        cpu.esp += 4;
+        return;
+    }
+    sub_476d70_guest(app, cpu);
 }
 
 }

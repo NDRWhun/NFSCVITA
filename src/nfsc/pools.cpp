@@ -4,7 +4,6 @@
 #include <lib/event.h>
 #include <lib/memmap.h>
 #include <lib/thread.h>
-#include <platform/config.h>
 #include <platform/gxm.h>
 #include <platform/log.h>
 #include <platform/perf.h>
@@ -26,11 +25,12 @@ const x86::reg32 PoolObjects = 0x00A84D00;
 const x86::reg32 PoolStride = 100;
 const int PoolCount = 16;
 
-// The car pool's size in KB (65000). LoadGlobalChunks (0x6b6e00) reserves the Track Streaming block for the track
-// sections, this size and the frame buffers at boot; it and the front end and in-game loaders (0x6b8030, 0x6bbdf0)
-// size the car pool inside that block from it.
+// The car pool's size in KB (the game's 65000). LoadGlobalChunks (0x6b6e00) reserves the Track Streaming block for
+// the track sections, this size and the frame buffers at boot; it and the front end and in-game loaders (0x6b8030,
+// 0x6bbdf0) size the car pool inside that block from it. The port's 40000 KB leaves that much more guest memory free;
+// cars and parts are evicted sooner when the pool runs full.
 const x86::reg32 CarPoolKb = 0x00A62C48;
-const int GameCarPoolKb = 65000;
+const int PortCarPoolKb = 40000;
 
 // TheTrackStreamer: sections out of memory +0x28, its TSMemoryPool +0x73C (total size +0x08, free +0x14, node list
 // head +0x28; nodes: next +0, size +0x0C, allocated +0x10, at most 192). The car pool's size inside it (CarLoader).
@@ -101,10 +101,10 @@ void logPools()
         const streaming::Counters c = streaming::counters();
         length += snprintf(line + length, sizeof(line) - size_t(length),
                            " track %u/%u/%u, largest free %u, cars %u, out of memory %u; unloads %u (%u KB), "
-                           "jettisons %u, make space %u, activations waiting %u",
+                           "jettisons %u, make space %u",
                            (total - cars) / 1024, used >= cars ? (used - cars) / 1024 : 0, c.trackPeakKb,
                            largestFree(trackPool) / 1024, cars / 1024, read32(TrackStreamer + TsOutOfMemory),
-                           c.unloads, c.unloadedKb, c.jettisons, c.makeSpace, c.waiting);
+                           c.unloads, c.unloadedKb, c.jettisons, c.makeSpace);
     }
     pf::logInfo("%s", line);
 }
@@ -119,9 +119,7 @@ void report(uint32_t)
 
 void install()
 {
-    const int carPool = std::min(std::max(pf::Config::getInt("car_pool_kb", 40000), 20000), GameCarPoolKb);
-    rc::st32(CarPoolKb, x86::reg32(carPool));
-    pf::logInfo("pools: car pool %d KB (the game's %d KB)", carPool, GameCarPoolKb);
+    rc::st32(CarPoolKb, x86::reg32(PortCarPoolKb));
     win32::MemMap::setUseLog(&logPools);
     if (pf::perf::enabled())
         pf::perf::setReporter(&report);

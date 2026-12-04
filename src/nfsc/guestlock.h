@@ -156,8 +156,8 @@ private:
     pf::LwMutex& m_mutex;
 };
 
-// Holds the lock only while a display call (display_overlap) or an audio update (audio_parallel) runs beside the game
-// thread; the flags change only on the game thread outside such guards.
+// Holds the lock only while a display call or an audio update (audio_parallel) runs beside the game thread; the flags
+// change only on the game thread outside such guards.
 class ConcurrentLockGuard
 {
 public:

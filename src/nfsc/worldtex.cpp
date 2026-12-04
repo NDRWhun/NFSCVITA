@@ -1,8 +1,8 @@
 // World textures of the track regions' stream sections at reduced resolution. Each region's table gives a section
 // with texture packs a smaller size, and its reads of the stream file give the section as if it were repacked
-// without the top mip levels of its textures: world_texture_drop levels for the world texture section Y0 (eleven
-// texture packs that the streamer reads whole into one Main Pool block when the world loads, 0x79ebf4),
-// section_texture_drop for the other sections. The other chunks keep their offsets modulo 128, so the part of a
+// without the top mip levels of its textures: two levels for the world texture section Y0 (eleven texture packs that
+// the streamer reads whole into one Main Pool block when the world loads, 0x79ebf4; at full resolution it needs
+// 74 MB at once) and two for the other sections. The other chunks keep their offsets modulo 128, so the part of a
 // section that stays after activation (the perm chunks, which 0x699420 copies out) keeps its layout and size. The
 // layouts are built on a thread of their own from start-up and kept in worldtex.cache in the data folder, which
 // later starts read while the region's files and the levels are unchanged; a region's files wait for its layouts
@@ -11,7 +11,6 @@
 #include "worldtex.h"
 
 #include <lib/file.h>
-#include <platform/config.h>
 #include <platform/cores.h>
 #include <platform/log.h>
 #include <platform/sync.h>
@@ -135,8 +134,9 @@ struct Texture
 };
 
 bool         s_installed = false;
-int          s_worldLevels = 0;
-int          s_sectionLevels = 0;
+// Top mip levels left out of section Y0 and of the other sections (the approved texture resolution).
+const int    s_worldLevels = 2;
+const int    s_sectionLevels = 2;
 Region       s_regions[RegionCount];
 pf::Thread*  s_builder = nullptr;
 x86::reg32   s_cachedTable = 0;
@@ -1033,12 +1033,6 @@ int droppedLevels(x86::reg32 data)
 
 void install()
 {
-    s_worldLevels = std::min(std::max(pf::Config::getInt("world_texture_drop", 2), 0), 3);
-    s_sectionLevels = std::min(std::max(pf::Config::getInt("section_texture_drop", 2), 0), 3);
-    pf::logInfo("world textures: top %d mip level(s) left out of section Y0, %d of the other track sections",
-                s_worldLevels, s_sectionLevels);
-    if (!s_worldLevels && !s_sectionLevels)
-        return;
     installRegion<0>();
     installRegion<1>();
     s_installed = true;

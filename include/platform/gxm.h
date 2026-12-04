@@ -51,8 +51,7 @@ public:
 
     // Everything shown from now on is colour^(1/gamma).
     void setGamma(float gamma);
-    // Display rectangle a width x height window is shown in: the whole display for 960x544 or with the setting
-    // stretch=1, else the largest centred rectangle of the window's aspect (4:3 windows are pillarboxed).
+    // Display rectangle a width x height window is shown in: the whole display (other resolutions are stretched).
     static Rect windowRect(uint32_t width, uint32_t height);
 
     // ---- Direct3D frames and resources: game thread only ----
@@ -94,7 +93,7 @@ public:
     void release(render::BufferStorage* buffer);
     MemoryCounts memoryCounts();
 
-    // Display thread, setting gxm_list_handoff: a display call begins (true) or has ended (false). The core-2
+    // Display thread: a display call begins (true) or has ended (false). The core-2
     // command list helper claims no range while a call runs, except while it waits for the GPU.
     void displayCall(bool running);
 

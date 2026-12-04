@@ -164,7 +164,7 @@ public:
     void release(render::DepthStorage* depth);
     void release(render::BufferStorage* buffer);
     MemoryCounts memoryCounts() const;
-    // Display thread (gxm_list_handoff): a display call begins (true) or ends (false).
+    // Display thread (hand-off): a display call begins (true) or ends (false).
     void displayCall(bool running);
 
     // Render thread. Back buffer scenes go to the display surface when the frame's back buffer has the display
@@ -224,10 +224,8 @@ private:
     };
     void planFrame(const render::Frame& frame, bool stretchDirect);
     // Moves the alpha-tested draws of a scene's order after the opaque draws that follow them up to the next draw
-    // that is not depth-tested LESS/LESSEQUAL with depth write, full colour mask and no blend (setting draw_sort).
+    // that is not depth-tested LESS/LESSEQUAL with depth write, full colour mask and no blend.
     void sortScene(const render::Frame& frame, uint32_t scene);
-    // draw_sort=2, before that: opaque draws ahead of the earlier depth-tested draws that write no depth.
-    void opaqueFirst(const render::Frame& frame, const render::Target& target, uint32_t* order, uint32_t count);
     // perf_log: HSR flush transitions (alpha-tested to opaque or blended draw) before and after sortScene.
     struct SortStats
     {
@@ -359,11 +357,9 @@ private:
         uint32_t                frame = 0;      // frame its pools were begun for
         Thread*                 thread = nullptr;
         std::atomic<bool>       active{false};  // in runJobs: claiming or recording ranges
-        int                     priority = 0;   // a helper lowered by gxm_list_priority: its priority, else 0
-        bool                    raised = false; // render thread: set to ListWorkerPriority for the current wait
         const char*             perfName = nullptr;
         std::atomic<uint32_t>   ranges{0};      // ranges recorded in the current frame
-        bool                    handoff = false;    // gxm_list_handoff: claims only while the display thread is off
+        bool                    handoff = false;    // the core-2 helper: claims only while the display thread is off
     };
     // A range of a scene's draws recorded into one command list.
     struct Job
@@ -419,8 +415,8 @@ private:
     bool recordLists(const render::Frame& frame);
     void runJobs(Worker& worker);
     perf::ListWait waitJobs(uint32_t count);
-    // gxm_list_handoff: the display thread runs a call outside its GPU waits (true) or not; helpers waiting for it
-    // to stop are woken when it does.
+    // Hand-off: the display thread runs a call outside its GPU waits (true) or not; helpers waiting for it to stop
+    // are woken when it does.
     void setDisplayRuns(bool runs);
     bool displayWaits();
     // A hand-off helper, before a claim: returns once the display thread does not run or no range is left.
@@ -457,10 +453,7 @@ private:
     std::vector<uint8_t>        m_halfTarget;           // per draw: its scene's target stores half floats
     std::vector<ScenePlan>      m_plan;
     std::vector<uint32_t>       m_order;                // draw indices of the scenes, carried clears first
-    int                         m_drawSort = 1;         // setting draw_sort
-    bool                        m_trilinear = true;     // setting trilinear (0: the nearest level, filtered)
     std::vector<uint32_t>       m_held;                 // sortScene: alpha-tested draws not placed yet
-    std::vector<uint32_t>       m_opaque;               // opaqueFirst: opaque draws not placed yet
     SortStats                   m_sortStats;
     bool                        m_timeDraws = false;    // setting render_phases
     DrawTimes                   m_drawTimes = {};
@@ -478,9 +471,9 @@ private:
     std::atomic<uint32_t>       m_doneJobs{0};
     std::atomic<int>            m_waiting{0};           // 1: the render thread waits on m_jobsDone
     std::atomic<bool>           m_stop{false};
-    bool                        m_raise = true;         // gxm_list_raise: a lowered helper is raised while waited for
-    // gxm_list_handoff: the core-2 helper keeps one priority above the display thread and claims ranges only while
-    // the display thread is blocked (between its calls, and in a call while it waits for the GPU or a frame slot).
+    // Hand-off (set once the helpers run): the core-2 helper keeps one priority above the display thread and claims
+    // ranges only while the display thread is blocked (between its calls, and in a call while it waits for the GPU
+    // or a frame slot).
     bool                        m_handoff = false;
     std::atomic<int>            m_displayThread{0};     // the thread that runs display calls
     std::atomic<bool>           m_displayRuns{false};

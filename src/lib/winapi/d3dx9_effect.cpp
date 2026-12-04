@@ -96,7 +96,6 @@ struct Translation
     uint64_t    hash;
     bool        pixel;
     uint8_t     program;        // render::VertexProgram or render::FragmentProgram
-    bool        motionBlur = false;     // above the device's shader model: valid only with motion_blur=1
 };
 
 const Translation s_translations[] = {
@@ -180,10 +179,11 @@ const Translation s_translations[] = {
     { 0x6ab7a65c39a6bc6cull, true, render::FpDepthTexture },
     { 0x740fc25f6a3ff062ull, false, render::VpDepthSkinned },   // WORLDDEPTH skinned
     { 0xc4937a1e3713a8d1ull, true, render::FpCasterDepth },
-    { 0xdcb619bfe49c24ecull, false, render::VpMotionBlur, true },   // VISUALTREATMENT motionblur (shader 3)
-    { 0x863fc3d105e96a17ull, true, render::FpMotionBlur, true },
-    { 0x00a100dd5b73b8f4ull, false, render::VpScreen, true },       // VISUALTREATMENT composite_blur (shader 3)
-    { 0x375aef8c38cb7b04ull, true, render::FpComposite, true },
+    // Above the device's shader model: their techniques stay invalid, so the game keeps Motion Blur hidden.
+    { 0xdcb619bfe49c24ecull, false, render::VpMotionBlur },     // VISUALTREATMENT motionblur (shader 3)
+    { 0x863fc3d105e96a17ull, true, render::FpMotionBlur },
+    { 0x00a100dd5b73b8f4ull, false, render::VpScreen },         // VISUALTREATMENT composite_blur (shader 3)
+    { 0x375aef8c38cb7b04ull, true, render::FpComposite },
     { 0xa4369c21ff958289ull, false, render::VpCar },            // CAR car (shader 1; the same registers)
     { 0xd9472f802191f2c2ull, true, render::FpCar1 },
     { 0x5064c0f8c5844154ull, false, render::VpCarNormalMap1 },  // CARNORMALMAP car_normalmap (shader 1)
@@ -210,14 +210,49 @@ const Translation s_translations[] = {
     { 0xf68fe200a7e388f7ull, true, render::FpTextureOpaque },
 };
 
-// The fragment program of a translation: with vt_lut=nearest (unless it is "blend") the visual treatment programs
-// that read the nearest colour cube slice.
+// Constants of a vertex shader that its translation leaves out on purpose: the shader reads them only for outputs the
+// one pixel shader named here never reads. They are not bound, and a pass pairs the vertex shader only with that
+// pixel shader (any other pass with it is not drawn, as before); any other constant beyond the translation's
+// registers still refuses the shader.
+struct Unread
+{
+    uint64_t    hash;
+    uint64_t    pixelHash;
+    const char* names[5];
+};
+
+const Unread s_unread[] = {
+    // UCAP main_1_1 (the only vs_1_1 and ps_1_1 of IDI_UCAP_FX, nowhere else in NFSC.exe): normal weights c80-c91,
+    // eye position c92 and clamp/scale c93 feed oT1-oT3 only; the ps_1_1 reads t0 alone (tex t0; mov r0.rgb, t0).
+    { 0x9e041a9c72460c32ull, 0xf68fe200a7e388f7ull,
+      { "cavPcaWeightsNX", "cavPcaWeightsNY", "cavPcaWeightsNZ", "cvLocalEyePos", "cvClampAndScales" } },
+};
+
+// The pixel shader a vertex shader's left-out constant restricts it to, or 0 when the constant is not left out.
+uint64_t leftOut(uint64_t hash, bool pixel, const std::string& name)
+{
+    if (pixel)
+        return 0;
+    for (const Unread& u : s_unread)
+    {
+        if (u.hash != hash)
+            continue;
+        for (const char* n : u.names)
+        {
+            if (n && name == n)
+                return u.pixelHash;
+        }
+    }
+    return 0;
+}
+
+// The fragment program of a translation: the visual treatment programs that read the nearest colour cube slice
+// instead of blending two (a cheaper full-screen pass).
 uint8_t translatedFragment(uint8_t program)
 {
-    static const bool s_blend = strcasecmp(pf::Config::getString("vt_lut", "nearest"), "blend") == 0;
-    if (!s_blend && program == render::FpVisualTreatment)
+    if (program == render::FpVisualTreatment)
         return render::FpVisualTreatmentNearest;
-    if (!s_blend && program == render::FpVisualTreatmentEnhanced)
+    if (program == render::FpVisualTreatmentEnhanced)
         return render::FpVisualTreatmentEnhancedNearest;
     return program;
 }
@@ -358,7 +393,7 @@ struct ShaderBinding
     bool                        pixel = false;
     uint64_t                    hash = 0;
     uint8_t                     program = NoProgram;
-    bool                        motionBlur = false;     // Translation::motionBlur
+    uint64_t                    onlyWithPixel = 0;      // constants left out (s_unread): the one pixel shader it may pair with
     std::vector<ShaderConstant> constants;
     std::vector<std::pair<int, uint32_t>> samplers;     // sampler parameter, register
 };
@@ -1231,7 +1266,6 @@ void Effect::bindShaders()
             if (t.hash == shader.hash && t.pixel == shader.pixel)
             {
                 shader.program = t.pixel ? translatedFragment(t.program) : t.program;
-                shader.motionBlur = t.motionBlur;
             }
         }
         uint32_t size = 0;
@@ -1264,6 +1298,11 @@ void Effect::bindShaders()
             const uint32_t end = uint32_t(c.registerIndex) + c.registerCount;
             if (shader.program != NoProgram && end > (c.registerSet == RegisterSetSampler ? samplers : registers))
             {
+                if (const uint64_t pixelHash = leftOut(shader.hash, shader.pixel, c.name))
+                {
+                    shader.onlyWithPixel = pixelHash;
+                    continue;
+                }
                 pf::logError("d3dx9: effect %s: shader %016llx reads %s beyond its translation", m_resourceName.c_str(),
                              static_cast<unsigned long long>(shader.hash), c.name.c_str());
                 shader.program = NoProgram;
@@ -1287,7 +1326,14 @@ void Effect::bindShaders()
     {
         const ShaderBinding* vs = pass.vertexBinding >= 0 ? &m_shaders[size_t(pass.vertexBinding)] : nullptr;
         const ShaderBinding* ps = pass.pixelBinding >= 0 ? &m_shaders[size_t(pass.pixelBinding)] : nullptr;
-        if (vs && ps && vs->program != NoProgram && ps->program != NoProgram)
+        if (vs && vs->program != NoProgram && vs->onlyWithPixel && (!ps || ps->hash != vs->onlyWithPixel))
+        {
+            pf::logError("d3dx9: effect %s: shader %016llx leaves out constants that pixel shader %016llx may read",
+                         m_resourceName.c_str(), static_cast<unsigned long long>(vs->hash),
+                         static_cast<unsigned long long>(ps ? ps->hash : 0));
+            pass.drawable = false;
+        }
+        else if (vs && ps && vs->program != NoProgram && ps->program != NoProgram)
         {
             uint8_t fragment = ps->program;
             for (const Pairing& p : s_pairings)
@@ -1993,10 +2039,9 @@ bool Effect::techniqueValid(int t) const
 {
     D3DCAPS9 caps;
     Direct3D::fillCaps(&caps);
-    static const bool s_motionBlur = pf::Config::getBool("motion_blur", false);
-    static const bool s_roadReflection = pf::Config::getBool("road_reflection", false);
-    // road_reflection=0: the reflection chain's last pass is invalid, so the game limits Road Reflection to off.
-    if (!s_roadReflection && m_techniques[size_t(t)].name == "CombineReflectionColourAndHeadlightAlpha")
+    // The reflection chain's last pass is invalid, so the game limits Road Reflection to off (it costs a reflection
+    // view and four post passes every frame).
+    if (m_techniques[size_t(t)].name == "CombineReflectionColourAndHeadlightAlpha")
         return false;
     for (int p : m_techniques[size_t(t)].passes)
     {
@@ -2004,11 +2049,7 @@ bool Effect::techniqueValid(int t) const
         const bool above =
             (pass.vertexShader && (rc::ld32(pass.vertexShader) & 0xffff) > (caps.field[CapsVertexShaderVersion] & 0xffff))
             || (pass.pixelShader && (rc::ld32(pass.pixelShader) & 0xffff) > (caps.field[CapsPixelShaderVersion] & 0xffff));
-        // Above the caps: only the motion blur translations, with the setting on.
-        const bool translated = pass.vertexBinding >= 0 && pass.pixelBinding >= 0
-                             && m_shaders[size_t(pass.vertexBinding)].motionBlur
-                             && m_shaders[size_t(pass.pixelBinding)].motionBlur;
-        if (above && !(s_motionBlur && translated))
+        if (above)
             return false;
     }
     return true;
@@ -3081,7 +3122,7 @@ uint32_t changes()
 
 bool sameCheck()
 {
-    static const bool s_check = pf::Config::getBool("shadow_same_skip", false);
+    static const bool s_check = pf::Config::devBool("shadow_same_skip", false);
     return s_check;
 }
 

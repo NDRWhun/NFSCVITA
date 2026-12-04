@@ -57,7 +57,7 @@ const char* const s_names[] = { "D3DXMatrixMultiply", "D3DXVec4Transform", "D3DX
 
 bool shadowOn()
 {
-    static const bool s_on = pf::Config::getBool("shadow_d3dx_direct", false);
+    static const bool s_on = pf::Config::devBool("shadow_d3dx_direct", false);
     return s_on;
 }
 

@@ -1,7 +1,6 @@
 #include "framephases.h"
 #include "display.h"
 #include "overlap.h"
-#include "scenery.h"
 #include "sections.h"
 #include "solids.h"
 
@@ -28,6 +27,7 @@ void sub_7275a0_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_72e5b0_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_729770_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_730cb0_guest(win32::WinApplication* app, x86::CPU& cpu);
+void sub_79afa0_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_7d1c40_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_72bc30_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_74e350_guest(win32::WinApplication* app, x86::CPU& cpu);
@@ -73,10 +73,10 @@ const int Worst = 3;
 // After them, parts inside those (inclusive, any pass): scenery culling, world models, list sorting, the 3D frame's
 // set-up calls, the HUD layer's 2D call and light flare pools.
 enum DisplayPart { Frame3d, Reflection, EnvFace, Mirror, Depth, MainView, Post, Hud, GpuQuery, SceneryCull,
-                   WorldModels, ListSort, PreDisplay, Setup1, Setup2, Hud2d, HudFlares, DisplayPartCount };
+                   WorldModels, ListSort, PreDisplay, Setup1, Setup2, Hud2d, HudFlares, FeLock, DisplayPartCount };
 const char* const s_displayNames[DisplayPartCount] = {
     "3d", "reflection", "envmap", "mirror", "depth", "main", "post", "hud", "gpuquery", "scenerycull",
-    "worldmodels", "listsort", "predisplay", "setup7103c0", "setup714db0", "hud7300d0", "hudflares" };
+    "worldmodels", "listsort", "predisplay", "setup7103c0", "setup714db0", "hud7300d0", "hudflares", "felock" };
 // Game frame parts; the loading parts nest (inclusive): resource file service (decompression and its chunks),
 // queued file callbacks (section loads and their chunks), chunk loads, table fix-ups, decompression, file reads.
 enum GamePart { Sim, Updates, Events, World, FrontEnd, Loading, Barrier, FileService, FileCallbacks, Chunks, FixUps,
@@ -127,8 +127,8 @@ uint32_t s_earlyFrameUs = 0;
 // The serial part over the interval (game thread only): frames, their totals (all, with an early barrier), the parts,
 // barriers passed in its regions by site, and the display thread's front end waits (under s_lock).
 const char* const s_serialNames[SerialPartCount] = {
-    "events", "releases", "frees", "sections", "anim", "world", "render", "camera", "streaming", "post",
-    "filecallbacks", "frontend", "start" };
+    "events", "releases", "frees", "sections", "anim", "world", "render", "camera", "post", "filecallbacks",
+    "frontend", "start" };
 uint32_t s_serialFrames = 0, s_serialUs = 0, s_serialEarlyFrames = 0, s_serialEarlyUs = 0, s_serialMaxUs = 0;
 uint32_t s_serialParts[SerialPartCount];
 const int RegionSites = 16;
@@ -147,7 +147,7 @@ uint32_t s_periods = 0, s_periodUs = 0, s_periodCallUs = 0;
 bool s_serialArmed = false;
 uint32_t s_feWaits = 0, s_feWaitUs = 0, s_feWaitMaxUs = 0, s_feTimeouts = 0;
 // The serial part's loading pieces over the interval (game thread only): runs, their total and longest, holds.
-const char* const s_loadNames[LoadPieceCount] = { "activation", "service", "callbacks", "nongame" };
+const char* const s_loadNames[LoadPieceCount] = { "service", "callbacks", "nongame", "steps", "forced" };
 uint32_t s_loadRuns[LoadPieceCount], s_loadUs[LoadPieceCount], s_loadMaxUs[LoadPieceCount], s_loadHolds[LoadPieceCount];
 // serial_detail: the deferred updates' callees over the interval and in the current frame, the frame's update count,
 // and the interval's frame whose callees took longest.
@@ -170,7 +170,29 @@ struct DisplayRecord
 {
     uint32_t total = 0;
     uint32_t parts[DisplayPartCount] = {};
+    uint32_t renderLate = 0;    // the waited frame's render start after its submit (gpu query wait)
 };
+
+// The over-50 census: classes, the interval's counts and period time per class (game thread).
+enum Over50Class { O50Query, O50QueryRenderLate, O50FeLock, O50FrontEnd, O50Envmap, O50Main, O50DisplayOther,
+                   O50Early, O50SerialLoad, O50Serial, O50Updates, O50Loading, O50SimCatchUp, O50Sim, O50GameOther,
+                   O50ClassCount };
+const char* const s_over50Names[O50ClassCount] = {
+    "display gpu query", "display gpu query render late", "display front end lock", "display front end",
+    "display envmap", "display main", "display other", "game early barrier", "game serial loading", "game serial",
+    "game updates", "game window loading", "game sim catch-up", "game sim", "game other" };
+const uint32_t Over50Us = 50000;
+uint32_t s_over50Count[O50ClassCount];
+uint32_t s_over50Us[O50ClassCount];
+uint32_t s_over50Max[O50ClassCount];
+uint32_t s_periodCount = 0;
+// Set as a display call starts (game thread): the period before it, the last call's record, the serial part, its
+// loading pieces and how late the game thread reached its barrier after the call had ended.
+uint32_t s_periodPendingUs = 0;
+DisplayRecord s_periodCall;
+uint32_t s_frameSerialUs = 0, s_periodLoadUs = 0, s_periodLateUs = 0;
+// The current frame's serial loading pieces and lateness (game thread).
+uint32_t s_frameLoadUs = 0, s_frameLateUs = 0;
 
 struct GameRecord
 {
@@ -191,6 +213,7 @@ uint32_t s_frameEarlyUs = 0;
 pf::LwMutex s_lock("frame_phases");
 uint32_t s_displayFrames = 0, s_displaySlow = 0;
 DisplayRecord s_displayWorst[Worst];
+DisplayRecord s_lastCall;
 uint32_t s_gameFrames = 0, s_gameSlow = 0;
 GameRecord s_gameWorst[Worst];
 uint32_t s_lineStart = 0;
@@ -225,6 +248,68 @@ void appendf(char* text, size_t size, size_t& length, const char* format, ...)
 double ms(uint32_t us)
 {
     return double(us) / 1000.0;
+}
+
+uint32_t over(uint32_t value, uint32_t base)
+{
+    return value > base ? value - base : 0;
+}
+
+// Game thread, at the end of the game frame whose MainLoop started the display call that ended a period over 50 ms:
+// the class of that period (see framephases.h).
+Over50Class over50Class(const DisplayRecord& call, const GameRecord& game, uint32_t serialUs, uint32_t serialLoadUs,
+                        uint32_t lateUs)
+{
+    // Display-led: a long call that the game thread waited for (it reached its barrier before the call ended, or
+    // less than 5 ms after).
+    if (call.total >= 40000 && lateUs < 5000)
+    {
+        // The call's part with the largest excess over its ordinary length.
+        const uint32_t feLock = call.parts[FeLock];
+        const uint32_t hud = over(call.parts[Hud], feLock);
+        const uint32_t excess[] = { over(call.parts[GpuQuery], 3000), over(feLock, 500), over(hud, 4000),
+                                    over(call.parts[EnvFace], 2000), over(call.parts[MainView], 16000),
+                                    over(call.total, call.parts[GpuQuery] + call.parts[Hud] + call.parts[EnvFace] +
+                                         call.parts[MainView] + 12000) };
+        const Over50Class classes[] = { O50Query, O50FeLock, O50FrontEnd, O50Envmap, O50Main, O50DisplayOther };
+        int best = 0;
+        for (int i = 1; i < 6; ++i)
+        {
+            if (excess[i] > excess[best])
+                best = i;
+        }
+        if (classes[best] == O50Query && call.renderLate > 15000)
+            return O50QueryRenderLate;
+        return classes[best];
+    }
+    if (game.earlySite && game.parts[Barrier] >= 10000)
+        return O50Early;
+    // Game-led: the serial part's loading pieces (section activation steps, deferred service and file callbacks,
+    // ServiceNonGameState), the rest of the serial part, the deferred updates, and, when the game thread reached its
+    // barrier after the call had ended, the loading in its window, its sim (catch-up with 3+ steps) or the rest.
+    const uint32_t load = std::max(game.parts[Loading], game.parts[FileCallbacks] + game.parts[FileService]);
+    const uint32_t windowLoad = over(load, serialLoadUs);
+    // The sim flush holds the file callbacks it runs and its barrier waits.
+    const uint32_t sim = over(game.parts[Sim], game.parts[Barrier] + game.parts[FileCallbacks]);
+    const uint32_t counted = load + game.parts[Sim] + game.parts[Updates] + game.parts[FrontEnd] + game.parts[World] +
+                             game.parts[Events];
+    const uint32_t values[] = { serialLoadUs, over(serialUs, serialLoadUs + game.parts[Updates] + 4000),
+                                game.parts[Updates], windowLoad, sim, over(game.total, counted) };
+    int best = 0;
+    for (int i = 1; i < 6; ++i)
+    {
+        if (values[i] > values[best])
+            best = i;
+    }
+    switch (best)
+    {
+    case 0: return O50SerialLoad;
+    case 1: return O50Serial;
+    case 2: return O50Updates;
+    case 3: return O50Loading;
+    case 4: return game.steps >= 3 ? O50SimCatchUp : O50Sim;
+    default: return O50GameOther;
+    }
 }
 
 // Game thread: the serial part's line (per frame: total, frames with an early barrier, max, parts, barriers passed in
@@ -497,6 +582,27 @@ void logLine()
     }
     if (length)
         pf::logInfo("%s", text);
+    // The over-50 census of the interval.
+    length = 0;
+    uint32_t periods = 0;
+    for (int c = 0; c < O50ClassCount; ++c)
+        periods += s_over50Count[c];
+    appendf(text, sizeof(text), length, "perf: over 50: %u of %u periods (presents over 50 ms %u)", unsigned(periods),
+            unsigned(s_periodCount), unsigned(pf::perf::takePresentsOver50()));
+    s_periodCount = 0;
+    bool shown = false;
+    for (int c = 0; c < O50ClassCount; ++c)
+    {
+        if (!s_over50Count[c])
+            continue;
+        appendf(text, sizeof(text), length, "%s %s %u in %.1f ms (max %.1f)", shown ? "," : " |", s_over50Names[c],
+                unsigned(s_over50Count[c]), ms(s_over50Us[c]), ms(s_over50Max[c]));
+        shown = true;
+    }
+    pf::logInfo("%s", text);
+    std::fill(s_over50Count, s_over50Count + O50ClassCount, 0u);
+    std::fill(s_over50Us, s_over50Us + O50ClassCount, 0u);
+    std::fill(s_over50Max, s_over50Max + O50ClassCount, 0u);
     logSerial(text, sizeof(text));
     s_gameFrames = s_gameSlow = 0;
     std::fill(s_gameWorst, s_gameWorst + Worst, GameRecord());
@@ -546,9 +652,11 @@ void displayDone(uint32_t microseconds)
     DisplayRecord record;
     record.total = microseconds;
     s_display[GpuQuery] = pf::perf::takeDisplayFrameWait(pf::perf::DisplayGpu);
+    record.renderLate = pf::perf::takeQueryRenderLate();
     std::copy(s_display, s_display + DisplayPartCount, record.parts);
     std::fill(s_display, s_display + DisplayPartCount, 0u);
     pf::LwLockGuard guard(s_lock);
+    s_lastCall = record;
     ++s_displayFrames;
     if (microseconds > SlowUs)
     {
@@ -582,12 +690,24 @@ void gameDone(uint32_t microseconds)
         ++s_gameSlow;
         keepWorst(s_gameWorst, record);
     }
+    if (s_periodPendingUs > Over50Us)
+    {
+        const Over50Class c = over50Class(s_periodCall, record, s_frameSerialUs, s_periodLoadUs, s_periodLateUs);
+        ++s_over50Count[c];
+        s_over50Us[c] += s_periodPendingUs;
+        s_over50Max[c] = std::max(s_over50Max[c], s_periodPendingUs);
+    }
+    s_periodPendingUs = 0;
+    s_frameSerialUs = s_periodLoadUs = s_periodLateUs = 0;
     const uint32_t now = pf::perf::now();
     if (!s_lineStart)
         s_lineStart = now;
     if (now - s_lineStart >= LineUs)
     {
         s_lineStart = now;
+        // The lines go to the log writer, so the game thread (holding the execution lock, which the
+        // display thread's FEngine::Render waits for) never waits for the memory card here.
+        const pf::LogDefer deferred;
         logLine();
     }
 }
@@ -646,6 +766,7 @@ void serialTotal(uint32_t microseconds, bool early)
     if (!s_serialArmed)
         return;
     s_serialArmed = false;
+    s_frameSerialUs = microseconds;
     ++s_serialFrames;
     s_serialUs += microseconds;
     s_serialMaxUs = std::max(s_serialMaxUs, microseconds);
@@ -712,6 +833,7 @@ void handoff(uint32_t goUs, uint32_t doneAt, uint32_t waitAt, uint32_t wokeAt, u
     {
         ++s_lateFrames;
         s_lateUs += waitAt - doneAt;
+        s_frameLateUs = waitAt - doneAt;
         return;
     }
     const uint32_t wake = int32_t(wokeAt - doneAt) > 0 ? wokeAt - doneAt : 0;
@@ -723,8 +845,20 @@ void handoff(uint32_t goUs, uint32_t doneAt, uint32_t waitAt, uint32_t wokeAt, u
 void period(uint32_t periodUs, uint32_t callUs)
 {
     ++s_periods;
+    ++s_periodCount;
     s_periodUs += periodUs;
     s_periodCallUs += callUs;
+    s_periodPendingUs = periodUs;
+    s_periodLoadUs = s_frameLoadUs;
+    s_periodLateUs = s_frameLateUs;
+    s_frameLoadUs = s_frameLateUs = 0;
+    pf::LwLockGuard guard(s_lock);
+    s_periodCall = s_lastCall;
+}
+
+void frontEndLock(uint32_t microseconds)
+{
+    addDisplay(FeLock, microseconds);
 }
 
 void serialBarrier(SerialRegion region, uint32_t site)
@@ -769,6 +903,9 @@ void loadPiece(LoadPiece piece, uint32_t microseconds)
 {
     if (!pf::perf::enabled() || piece >= LoadPieceCount)
         return;
+    // The serial part's pieces (a rest run at once may also come in the game thread's window, or inside a callback).
+    if (piece != LoadForced)
+        s_frameLoadUs += microseconds;
     ++s_loadRuns[piece];
     s_loadUs[piece] += microseconds;
     s_loadMaxUs[piece] = std::max(s_loadMaxUs[piece], microseconds);
@@ -853,7 +990,8 @@ NFSC_DISPLAY_PASS(72e350, Mirror, PassMirror)
 NFSC_DISPLAY_PASS(7275a0, Depth, PassDepth)
 NFSC_DISPLAY_PASS(72e5b0, MainView, PassMain)
 NFSC_DISPLAY_PASS(729770, Post, PassPost)
-// The front end/HUD layer; with display_overlap=4 after MainLoop's FEManager::Update of the call's frame.
+// The front end/HUD layer; while display calls run beside the game thread, after MainLoop's FEManager::Update of the
+// call's frame.
 void sub_730cb0(win32::WinApplication* app, x86::CPU& cpu)
 {
     const pf::layers::PassScope tag(pf::layers::PassHud);
@@ -867,19 +1005,9 @@ void sub_730cb0(win32::WinApplication* app, x86::CPU& cpu)
     sub_730cb0_guest(app, cpu);
     phases::addDisplay(phases::Hud, pf::perf::now() - start);
 }
-// GrandSceneryCullInfo::StuffScenery (native or translated, scenery.cpp), WorldModel::Render, the draw list sort,
-// Render::PreDisplay, two set-up calls of the 3D frame, the HUD layer's 2D call and its two light flare pool calls.
-void sub_79afa0(win32::WinApplication* app, x86::CPU& cpu)
-{
-    if (!pf::perf::enabled())
-    {
-        scenery::stuffSceneryEntry(app, cpu);
-        return;
-    }
-    const uint32_t start = pf::perf::now();
-    scenery::stuffSceneryEntry(app, cpu);
-    phases::addDisplay(phases::SceneryCull, pf::perf::now() - start);
-}
+// GrandSceneryCullInfo::StuffScenery, WorldModel::Render, the draw list sort, Render::PreDisplay, two set-up calls of
+// the 3D frame, the HUD layer's 2D call and its two light flare pool calls.
+NFSC_DISPLAY_TIMED(79afa0, SceneryCull)
 NFSC_DISPLAY_TIMED(7d1c40, WorldModels)
 NFSC_DISPLAY_TIMED(72bc30, ListSort)
 NFSC_DISPLAY_TIMED(74e350, PreDisplay)

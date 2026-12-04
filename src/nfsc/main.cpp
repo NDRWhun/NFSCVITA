@@ -6,9 +6,7 @@
 #include "display.h"
 #include "input.h"
 #include "mixrate.h"
-#include "overlap.h"
 #include "pools.h"
-#include "streaming.h"
 #include "worldtex.h"
 
 #include <lib/file.h>
@@ -88,6 +86,7 @@ static bool loadExecutable(std::vector<uint8_t>& image)
         pf::logError("%s: SHA-256 %s, expected %s", exeFile, hash.c_str(), nfsc::layout::exeSha256);
         return false;
     }
+    pf::logNote("%s: found, SHA-256 matches", exeFile);
     return true;
 }
 
@@ -116,21 +115,27 @@ int main(int, char**)
     mkdir("ux0:data", 0777);
     mkdir(s_dataDirectory.c_str(), 0777);
     pf::logInit(dataPath("nfscvita.log").c_str());
-    pf::logInfo("NFSCVITA starting");
-    pf::logInfo("NFSCVITA is free software under the GNU GPL v3, without warranty; source: "
-                "https://github.com/NDRWhun/NFSCVITA");
+    pf::logNote("%s; free software under the GNU GPL v3, without warranty; source: "
+                "https://github.com/NDRWhun/NFSCVITA", pf::logSession());
     pf::logInfo("arm clock: request 500 MHz returned 0x%08X, running at %d MHz", unsigned(clock500),
                 scePowerGetArmClockFrequency());
+#ifndef NFSC_PLAYTEST
     x86::mmxSelfTest();
     x86::fpuSelfTest();
+#endif
     pf::Config::load(dataPath("nfscvita.cfg").c_str());
-    pf::logSetConsole(pf::Config::getBool("tty_log", false));
+    pf::logSetConsole(pf::Config::devBool("tty_log", false));
     pf::hostheap::configure();
     pf::cores::init();
-    pf::logSetAsync(pf::Config::getBool("log_async", false));
-    pf::perf::init(pf::Config::getBool("perf_log", pf::Config::getBool("bench", false)));
+    pf::logSetAsync(pf::Config::devBool("log_async", false));
+    pf::perf::init(pf::Config::devBool("perf_log", pf::Config::devBool("bench", false)));
+    if (pf::perf::enabled())
+        pf::logStartDeferWriter();
     pf::watchdog::start();
     pf::faulthandler::start();
+    pf::logNote("ARM %d MHz, core 3 %s, crash reports %s", scePowerGetArmClockFrequency(),
+                pf::cores::hasCore3() ? "available (CapUnlocker)" : "not available",
+                pf::faulthandler::on() ? "on (kubridge)" : "off (the kubridge plugin is not loaded)");
 #ifdef NFSC_PGO_GENERATE
     pf::pgo::start(dataPath(pf::pgo::FileName).c_str());
 #endif
@@ -154,14 +159,14 @@ int main(int, char**)
         nfsc::input::install();
         nfsc::bankcode::install();
         nfsc::worldtex::install();
-        nfsc::streaming::configure();
         nfsc::pools::install();
         nfsc::mixrate::install();
+#ifndef NFSC_PLAYTEST
         nfsc::census::configure(dataPath("census.txt").c_str());
+#endif
         nfsc::audioupdate::configure();
         nfsc::display::configure();
         nfsc::defer::configure();
-        nfsc::overlap::configure();
         if (!win32::File::setCurrentDirectory(s_guestGameFolder))
             pf::fatal("%s (the game folder) is missing", s_guestGameFolder);
         app.execute();

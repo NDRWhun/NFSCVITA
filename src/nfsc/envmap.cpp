@@ -6,12 +6,11 @@
 // combined matrices (the projection does not change). The game draws (and the cache keeps anew) at most one face a
 // frame: one without a kept copy, else the oldest one once the eye moved RecordMove metres from where it was kept or
 // after RecordAge frames; all six on the frames that refresh the whole cube. If the replayed views cannot be trusted
-// (the view check below), the game's faces are drawn again: envmap_faces=1 draws one face a frame in turn at every
-// update rate; all six are drawn on the first race frame after the cube is created and after frames without it.
+// (the view check below), the game's faces are drawn again, one face a frame in turn at every update rate; all six
+// are drawn on the first race frame after the cube is created and after frames without it.
 
 #include <lib/winapp.h>
 #include <native.h>
-#include <platform/config.h>
 #include <platform/log.h>
 #include <platform/perf.h>
 #include <recomp.h>
@@ -49,7 +48,6 @@ const uint32_t Faces = 6;
 const uint32_t PendingFrames = 8;              // a capture not back after this many frames is given up
 const uint32_t LineUs = 5000000;
 
-int s_faces = -1;               // envmap_faces: 1 one face a frame, 0 the game's schedule
 bool s_created = true;          // the cube was created since the last race frame
 x86::reg32 s_lastFrame = 0;     // frame count of the last race frame
 
@@ -201,6 +199,7 @@ void perfLine()
         return;
     envcache::Stats s;
     envcache::takeStats(&s);
+    const pf::LogDefer deferred;
     const double frames = s_lineFrames ? double(s_lineFrames) : 1.0;
     pf::logInfo("perf: envgpu: %u frames: replayed %.2f faces/frame, %.0f us/face, %.0f draws/face; recorded %.2f "
                 "faces/frame, %.0f us/face (the game's face pass); refreshes %u | captures %u, %.0f us each (render "
@@ -319,8 +318,6 @@ void sub_7218a0(win32::WinApplication* app, x86::CPU& cpu)
     s_gpuFrame = false;
     if (cpu.terminate || rc::ld32(GameState) != RaceState)
         return;
-    if (s_faces < 0)
-        s_faces = pf::Config::getInt("envmap_faces", 1) == 0 ? 0 : 1;
     const x86::reg32 frame = rc::ld32(FrameCount);
     const bool created = s_created;
     const bool refresh = s_created || frame != s_lastFrame + 1;
@@ -334,8 +331,6 @@ void sub_7218a0(win32::WinApplication* app, x86::CPU& cpu)
         plan(views, refresh);
         return;
     }
-    if (!refresh && !s_faces)
-        return;
     for (uint32_t face = 0; face < Faces; ++face)
     {
         const x86::reg32 view = rc::ld32(views + 4 * face);
@@ -373,7 +368,7 @@ void envmapFace(win32::WinApplication* app, x86::CPU& cpu)
             s_recordUs += pf::perf::now() - start;
         s_recordedAt[face] = s_plans;
         // The replayed views rest on the set-up view matrix being the camera's; three failures in a row turn the
-        // kept faces off (the game's faces again, envmap_faces).
+        // kept faces off (the game's faces again, one a frame).
         if (viewChecks(view))
         {
             s_checkRun = 0;

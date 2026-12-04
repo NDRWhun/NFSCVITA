@@ -6,7 +6,6 @@
 #include "guestcall.h"
 #include "hudports.h"
 #include "physics.h"
-#include "scenery.h"
 #include "sections.h"
 #include "sim.h"
 #include "vehicle.h"
@@ -419,7 +418,6 @@ void framePresented(uint32_t presentUs)
     physics::logShadow();
     collision::logShadow();
     feng::logShadow();
-    scenery::logShadow();
     hud::logShadow();
     sections::logShadow();
     vehicle::logShadow();

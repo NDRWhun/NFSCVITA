@@ -41,11 +41,10 @@ enum User
     UseAudioUpdate,     // the race frames' audio update thread (audio_parallel)
     UseGxm,             // GXM command list helper
     UseMovie,           // movie decode threads
-    UseDisplay,         // the display thread with display_core=3
     UserCount
 };
 
-// Probes core 3 (unless the setting core3=0 turns it off), reads the core-3 experiment settings (core3_use,
+// Probes core 3, reads the core-3 experiment settings (core3_use,
 // core3_lower, core3_burst), moves the calling (main) thread to the Main core and logs the layout. Call once at
 // start-up, before threads with a role are created.
 void init();

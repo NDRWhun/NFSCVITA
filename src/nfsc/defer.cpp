@@ -4,7 +4,6 @@
 #include "census.h"
 #include "display.h"
 #include "framephases.h"
-#include "streaming.h"
 
 #include <lib/memmap.h>
 #include <native.h>
@@ -58,7 +57,6 @@ struct Deferred
     x86::reg32 time;
 };
 
-bool s_enabled = false;
 bool s_replaying = false;
 std::vector<Deferred> s_queue;
 // Stands in for the event object while a queued update runs.
@@ -67,7 +65,7 @@ win32::MemMap* s_event = nullptr;
 // An update event's body: run now, or queued while deferring.
 void update(win32::MethodPtr body, win32::WinApplication* app, x86::CPU& cpu)
 {
-    if (s_enabled && !s_replaying)
+    if (!s_replaying)
     {
         s_queue.push_back(Deferred{ body, rc::ld32(cpu.ecx + EventTime) });
         cpu.esp += 4;
@@ -220,8 +218,7 @@ void replay(win32::WinApplication* app, x86::CPU& cpu)
 
 void configure()
 {
-    s_enabled = pf::Config::getBool("display_defer", true) || display::overlapEnabled();
-    s_detail = pf::Config::getBool("serial_detail", false);
+    s_detail = pf::Config::devBool("serial_detail", false);
 }
 
 bool detailTiming()
@@ -235,9 +232,7 @@ namespace native
 {
 
 // EventSys flush: runs the queued events, then the updates deferred during it; MainLoop's first flush starts after an
-// audio update running beside it (audio_parallel=2), and after it waits for a display call running beside it first,
-// activates the track section the last frame's ServiceGameState left (section_activate_per_frame), and may start the
-// frame's own display call (display_overlap=3).
+// audio update running beside it (audio_parallel=2), and after it waits for a display call running beside it first.
 void sub_5612c0(win32::WinApplication* app, x86::CPU& cpu)
 {
     const bool first = rc::ld32(cpu.esp) == defer::MainLoopFirstFlush;
@@ -263,16 +258,8 @@ void sub_5612c0(win32::WinApplication* app, x86::CPU& cpu)
         defer::replay(app, cpu);
         phases::updates(pf::perf::now() - replayStart);
     }
-    if (first && !display::concurrent())
-    {
-        const uint32_t streamingStart = pf::perf::enabled() ? pf::perf::now() : 0;
-        streaming::afterBarrier(app, cpu);
-        if (pf::perf::enabled())
-            phases::serial(phases::SerialStreaming, pf::perf::now() - streamingStart);
-    }
     if (!first)
         return;
-    display::startEarly(app, cpu, 3);
     phases::firstFlushEnd();
     if (!display::concurrent())
         display::watchBarriers(phases::RegionPost);
@@ -296,7 +283,8 @@ void sub_66c2a0(win32::WinApplication* app, x86::CPU& cpu)
     defer::update(&sub_66c2a0_guest, app, cpu);
 }
 
-// The sim's animation update event: deferred like the others with display_overlap, else run at once.
+// The sim's animation update event: deferred like the others while display calls run beside the game thread (always,
+// except while display_census 1-3 records frames), else run at once.
 void sub_66b8c0(win32::WinApplication* app, x86::CPU& cpu)
 {
     if (display::overlapEnabled())

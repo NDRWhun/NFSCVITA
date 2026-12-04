@@ -64,14 +64,18 @@ enum Count
     CountConstantRegisters, // registers recorded by them
     CountShims,             // shims called by the display thread
     CountD3dxDirect,        // D3DX maths called without the import path (nfsc/d3dxdirect.cpp)
-    CountPowCalls,          // _CIpow calls that reach the power function (pow_memo)
-    CountPowHits,           // of them, answered from the memo
     CountCount
 };
 
+#ifdef NFSC_PLAYTEST
+// The playtest build tags and counts nothing.
+constexpr bool g_on = false;
+constexpr bool g_passTags = false;
+#else
 extern bool g_on;
 // Passes are tagged: fx_profile or watchdog_crumbs (the hang watchdog's stall probe shows the pass).
 extern bool g_passTags;
+#endif
 // The display thread's tags: layer, pass and shim (index + 1 into the shim names, 0: none).
 extern std::atomic<uint8_t> g_layer;
 extern std::atomic<uint8_t> g_pass;

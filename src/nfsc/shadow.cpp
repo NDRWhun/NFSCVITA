@@ -14,12 +14,14 @@ namespace nfsc
 namespace shadow
 {
 
+#ifndef NFSC_PLAYTEST
 bool Group::active()
 {
     if (on_ < 0)
         on_ = pf::Config::getBool(key_, false) ? 1 : 0;
     return on_ != 0 && !running_;
 }
+#endif
 
 // Logs a difference of the current call while fewer than 16 calls differed before it.
 void Group::report(const char* name, const char* what, x86::reg32 guest, x86::reg32 native, int& found)

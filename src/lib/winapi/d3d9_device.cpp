@@ -4,7 +4,6 @@
 #include <winapi/d3d9_internal.h>
 #include <winapi/d3d9_direct.h>
 #include <winapi/d3d9_native.h>
-#include <platform/config.h>
 #include <platform/gxm.h>
 #include <platform/layers.h>
 #include <platform/log.h>
@@ -176,8 +175,6 @@ Device::Device(WinApplication* app, Direct3D* d3d, const D3DPRESENT_PARAMETERS& 
 {
     d3d->addRef();
     memset(&m_state, 0, sizeof(m_state));
-    // frame_rate=30 (default) shows each frame for two vblanks, 60 for one.
-    m_vblanks = pf::Config::getInt("frame_rate", 30) >= 60 ? 1 : 2;
     for (int c = 0; c < 3; ++c)
         for (int i = 0; i < 256; ++i)
             m_gammaRamp[c][i] = WORD(i * 257);
@@ -416,7 +413,8 @@ void Device::submit()
     }
     m_submitted = m_frame->index;
     const uint32_t start = pf::perf::enabled() ? pf::perf::now() : 0;
-    gpu().submitFrame(m_frame, m_vblanks);
+    // 30 fps: each frame is shown for two vblanks.
+    gpu().submitFrame(m_frame, 2);
     if (pf::perf::enabled())
         pf::perf::displayWait(pf::perf::DisplaySubmit, pf::perf::now() - start);
     m_frame = nullptr;
@@ -1026,6 +1024,8 @@ HRESULT Device::Present(WinApplication* app, x86::CPU& cpu, const RECT* source, 
     m_sceneOpen = false;
     drawFrameDone();
     pf::watchdog::progress();
+    if (pf::watchdog::g_frames.load(std::memory_order_relaxed) == 1)
+        pf::logNote("playing: first frame presented");
     return D3D_OK;
 }
 
@@ -1133,15 +1133,14 @@ bool powerOfTwo(uint32_t v)
     return v && !(v & (v - 1));
 }
 
-// The car environment cube and its face depth surfaces (0x0070DE00) are stored envmap_size square instead of 256;
-// they report 256 and are drawn at that size, scaled.
+// The car environment cube and its face depth surfaces (0x0070DE00) are stored 128 square instead of 256; they
+// report 256 and are drawn at that size, scaled.
 const UINT EnvironmentCubeSize = 256;
 const x86::reg32 EnvironmentCubeReturn = 0x0070DE86, EnvironmentDepthReturn = 0x0070DED1;
 
 uint16_t environmentCubeStored()
 {
-    static const int s_size = pf::Config::getInt("envmap_size", 128);
-    return uint16_t(s_size >= 16 && s_size <= int(EnvironmentCubeSize) && powerOfTwo(uint32_t(s_size)) ? s_size : 128);
+    return 128;
 }
 
 }

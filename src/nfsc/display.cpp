@@ -89,7 +89,11 @@ uint32_t s_gameWaitUs = 0;
 
 // watchdog_crumbs: the display thread's breadcrumbs and the game thread's last barrier, plain stores read by the
 // hang watchdog's stall probe.
+#ifdef NFSC_PLAYTEST
+constexpr bool s_crumbs = false;
+#else
 bool s_crumbs = false;
+#endif
 std::atomic<uint32_t> s_crumbCalls{0};
 std::atomic<uint32_t> s_crumbStartUs{0};
 std::atomic<bool> s_crumbInCall{false};
@@ -547,8 +551,8 @@ private:
     pf::Thread              m_thread;
 };
 
-bool s_parallel = false;
-int s_cpuMask = pf::Thread::Cpu2;
+// The display thread runs on core 2.
+const int s_cpuMask = pf::Thread::Cpu2;
 DisplayThread* s_thread = nullptr;
 // A call taken for overlap, started when its MainLoop frame ends (game thread only).
 bool s_pending = false;
@@ -591,18 +595,18 @@ void startPending()
     overlap::started();
 }
 
-// An overlapped call: from MainLoop, in a race frame unless display_overlap=2.
+// An overlapped call: from MainLoop, in a race frame.
 bool overlapCall(const x86::CPU& cpu)
 {
     return s_overlap && !cpu.terminate && rc::ld32(cpu.esp) == MainLoopDisplayReturn &&
-           (s_overlap == 2 || rc::ld32(GameFlowState) == FlowRacing);
+           rc::ld32(GameFlowState) == FlowRacing;
 }
 
-// display_overlap=3: the frame's display call started after its first flush; MainLoop's call then returns at once.
+// The frame's display call started early (before MainLoop's FEManager::Update); MainLoop's call then returns at once.
 bool s_startedEarly = false;
 
-// With display_overlap=4 the race frame's display call starts before MainLoop's FEManager::Update; the display
-// thread's front end layer and FEngine::Render wait for that update.
+// The race frame's display call starts before MainLoop's FEManager::Update; the display thread's front end layer and
+// FEngine::Render wait for that update.
 bool s_frontEnd = false;
 // FrontEndNone: no wait; FrontEndPending: the running call's FEManager::Update has not ended; FrontEndDone.
 enum FrontEndState { FrontEndNone, FrontEndPending, FrontEndDone };
@@ -720,7 +724,9 @@ void stallProbe(pf::watchdog::Text& text, uint32_t, uint32_t stalledBeat)
 void configure()
 {
     pf::layers::configure();
+#ifndef NFSC_PLAYTEST
     s_crumbs = pf::watchdog::crumbsOn();
+#endif
     if (s_crumbs)
     {
         pf::watchdog::setStallProbe(&stallProbe);
@@ -729,34 +735,16 @@ void configure()
     }
     // fx_profile tags the shims in the gate's enter call, so it keeps every call.
     s_shimInline = !pf::layers::on();
-    s_overlap = std::max(0, std::min(4, pf::Config::getInt("display_overlap", 4)));
-    if (s_overlap && census::recordsFrames())
-    {
-        pf::logError("display: display_overlap is off while display_census 1-3 records frames");
-        s_overlap = 0;
-    }
+    // Race frames' display calls start before FEManager::Update, beside the game thread; the front end layer waits
+    // for it. Census modes 1-3 record frames in turn with the game thread.
+    s_overlap = census::recordsFrames() ? 0 : 4;
+    if (!s_overlap)
+        pf::logError("display: display calls do not overlap while display_census 1-3 records frames");
     s_frontEnd = s_overlap == 4;
     if (s_frontEnd)
-    {
         s_frontEndDone = new pf::Semaphore("display_fe_wait", 0);
-        pf::logInfo("display: race frames' display calls start before FEManager::Update; the front end layer waits "
-                    "for it");
-    }
-    s_parallel = pf::Config::getBool("display_parallel", true) || s_overlap;
     if (s_overlap || audioupdate::enabled())
         win32::shimgate::install(&shimEnter, &shimLeave);
-    if (!s_parallel)
-        return;
-    int core = pf::Config::getInt("display_core", 2);
-    if (core < 0 || core > 3 || (core == 3 && !pf::cores::core3For(pf::cores::UseDisplay)))
-        core = 2;
-    s_cpuMask = pf::Thread::Cpu0 << core;
-    pf::logInfo("display: Main_DisplayFrame runs on its own thread on core %d, %s", core,
-                s_overlap == 4 ? "beside the game thread from each race frame's front end update"
-                : s_overlap == 3 ? "beside the game thread from the end of each race frame's first flush"
-                : s_overlap == 2 ? "beside the game thread's next frame in every frame"
-                : s_overlap == 1 ? "beside the game thread's next frame in race frames"
-                : "in turn with the game thread");
 }
 
 void shutdown()
@@ -778,9 +766,9 @@ void frameEnd(const x86::CPU& cpu)
     startPending();
 }
 
-void startEarly(win32::WinApplication* app, x86::CPU& cpu, int mode)
+void startEarly(win32::WinApplication* app, x86::CPU& cpu)
 {
-    if (s_overlap != mode || !s_thread || s_concurrent.load(std::memory_order_relaxed) || s_pending ||
+    if (!s_frontEnd || !s_thread || s_concurrent.load(std::memory_order_relaxed) || s_pending ||
         cpu.terminate || app->contextDepth() != 1 || rc::ld32(GameFlowState) != FlowRacing || rc::ld8(SkipDisplay))
         return;
     if (s_shimClasses.empty())
@@ -803,7 +791,7 @@ bool frontEndStart(win32::WinApplication* app, x86::CPU& cpu)
     {
     }
     s_frontEndState.store(FrontEndPending, std::memory_order_seq_cst);
-    startEarly(app, cpu, 4);
+    startEarly(app, cpu);
     if (s_startedEarly)
     {
         census::frontEndUpdate(true);
@@ -955,8 +943,8 @@ void closeShimGate()
 namespace native
 {
 
-// Main_DisplayFrame: on the display thread with display_parallel=1, else here; with display_overlap the game thread
-// returns at once from an overlapped call. A game thread holding the execution lock more than once keeps the call.
+// Main_DisplayFrame: on the display thread; the game thread returns at once from an overlapped call. A game thread
+// holding the execution lock more than once keeps the call.
 void sub_699230(win32::WinApplication* app, x86::CPU& cpu)
 {
     if (__builtin_expect(pf::faulthandler::g_test != 0, 0))
@@ -967,7 +955,7 @@ void sub_699230(win32::WinApplication* app, x86::CPU& cpu)
         cpu.esp += 4;
         return;
     }
-    if (display::s_parallel && app->contextDepth() == 1)
+    if (app->contextDepth() == 1)
     {
         display::startPending();
         display::barrier(app, cpu, false);

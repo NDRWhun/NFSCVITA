@@ -7,7 +7,7 @@
 #include <cstdint>
 
 // Hang watchdog: a thread of its own checks once a second that the game thread presents frames. After a stall of
-// watchdog_seconds (5 by default, watchdog=0 turns it off) it logs, once per stall, the kernel state of every host
+// 5 s it logs, once per stall, the kernel state of every host
 // thread, the held locks, then the guest view from the reporter, and logs again when frames come back; a stall
 // still going on 30 s later gets a second report. The report takes no lock and allocates nothing: each line goes
 // to a watchdog file on the internal storage (ur0:data/NFSCVITA_watchdog.txt) at once and the whole report to the

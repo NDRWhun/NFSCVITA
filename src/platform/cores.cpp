@@ -24,7 +24,7 @@ const char* const s_names[RoleCount] = { "game", "render", "main", "audio", "hel
 // core3_use names, in User order.
 const char* const s_userNames[UserCount] =
 {
-    "audio", "timer", "helper", "io", "mixwork", "audioupdate", "gxm", "movie", "display"
+    "audio", "timer", "helper", "io", "mixwork", "audioupdate", "gxm", "movie"
 };
 
 // Core of each role without and with core 3. The mixer shares the render core, which the render thread leaves
@@ -143,14 +143,13 @@ int burstEntry(void*)
 
 void init()
 {
-    const bool allowed = Config::getBool("core3", true);
-    s_core3 = allowed && probeCore3();
-    s_users = s_core3 ? parseUsers(Config::getString("core3_use", "all")) : 0;
-    const int lower = s_core3 ? std::min(std::max(Config::getInt("core3_lower", 0), 0), 127) : 0;
+    s_core3 = probeCore3();
+    s_users = s_core3 ? parseUsers(Config::devString("core3_use", "all")) : 0;
+    const int lower = s_core3 ? std::min(std::max(Config::devInt("core3_lower", 0), 0), 127) : 0;
     Thread::setCore3Lower(lower);
     Thread::setCurrentCpuMask(mask(Main));
     logInfo("cores: %s; game %d, render %d, main %d, audio %d, timer %d, helpers %d, io %d, mixer %d",
-            s_core3 ? "core 3 available (CapUnlocker)" : allowed ? "cores 0-2" : "cores 0-2 (core3=0)",
+            s_core3 ? "core 3 available (CapUnlocker)" : "cores 0-2",
             core(Game), core(Render), core(Main), core(Audio), core(Timer), core(Helper), core(Io), core(Mixer));
     if (!s_core3)
         return;
@@ -161,10 +160,10 @@ void init()
             snprintf(used + strlen(used), sizeof(used) - strlen(used), "%s%s", used[0] ? "," : "", s_userNames[i]);
     }
     logInfo("cores: on core 3: %s; their priorities %d steps lower (core3_lower)", used[0] ? used : "none", lower);
-    s_burstMs = uint32_t(std::min(std::max(Config::getInt("core3_burst", 0), 0), 5000));
+    s_burstMs = uint32_t(std::min(std::max(Config::devInt("core3_burst", 0), 0), 5000));
     if (!s_burstMs)
         return;
-    s_burstEveryMs = uint32_t(std::min(std::max(Config::getInt("core3_burst_every", 10), 1), 3600)) * 1000;
+    s_burstEveryMs = uint32_t(std::min(std::max(Config::devInt("core3_burst_every", 10), 1), 3600)) * 1000;
     // Lives until the process exits.
     Thread* thread = new Thread("core3_burst", &burstEntry, nullptr, Thread::PriorityHigh, 16 * 1024, Thread::Cpu3);
     thread->start();

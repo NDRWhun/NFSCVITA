@@ -112,7 +112,7 @@ void setThreadName(x86::reg32 threadId, const char* name);
 // Logs every thread that ran guest code: state, last shim call, last lock release and the code addresses on its
 // guest stack. owner: the control holding the execution lock, or null.
 void logThreads(WinApplication* app, const ThreadControl* owner);
-// fault_handler (pf::faulthandler::GuestReporter): the guest thread a host thread runs, its state and guest registers
+// Crash reports (pf::faulthandler::GuestReporter): the guest thread a host thread runs, its state and guest registers
 // as last stored, its last shim call and the game code addresses on its guest stack, and the guest address of a fault
 // address in guest memory. Reads without the table lock (the faulting thread may hold it); allocates nothing.
 void faultReport(int hostId, uint32_t faultAddress, pf::watchdog::Text& out);

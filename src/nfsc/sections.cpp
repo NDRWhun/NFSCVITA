@@ -39,7 +39,7 @@ unsigned s_compared = 0, s_differ = 0, s_reports = 0;
 bool shadowOn()
 {
     if (s_shadow < 0)
-        s_shadow = pf::Config::getBool("shadow_boundary", false) ? 1 : 0;
+        s_shadow = pf::Config::devBool("shadow_boundary", false) ? 1 : 0;
     return s_shadow != 0;
 }
 

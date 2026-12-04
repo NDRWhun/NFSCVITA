@@ -18,6 +18,21 @@ void logSetConsole(bool enabled);
 // note with the count. Text whose write failed stays queued and is tried again. Call once, at start-up. logShutdown
 // and fatal write what is queued first.
 void logSetAsync(bool enabled);
+// With perf_log: the lines a thread logs inside a LogDefer scope (the periodic perf_log lines of the render, game,
+// display and audio threads) are queued for the log_async writer thread, which writes them in order, one line a
+// write; every other line is written by its caller as before. Call once, at start-up, after logSetAsync.
+void logStartDeferWriter();
+// The calling thread's lines go to the writer while the scope lives (once logStartDeferWriter has run).
+class LogDefer
+{
+public:
+    LogDefer();
+    ~LogDefer();
+    LogDefer(const LogDefer&) = delete;
+    LogDefer& operator=(const LogDefer&) = delete;
+private:
+    int m_slot = -1;
+};
 
 // Logging since the last take (any thread): lines logged, file writes with their time and the longest, waits for the
 // log mutex, and for log_async the lines a full queue left out, failed writes (and the last error code, kept), the
@@ -39,9 +54,20 @@ int logMutexId();
 void logWriteRaw(const char* text, int length);
 // Commits the log file's written data to the storage device, so a forced power-off keeps it. No lock.
 void logSyncRaw();
+// The session marker, set by logInit: "NFSCVITA <version> (<app version>, build <id>), session <local date time>".
+// The first log line and every freeze and crash report start with it. No lock, no allocation.
+const char* logSession();
 
 void logDebug(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+// The few lines every build writes (version, start-up facts, settings taken, reports written): "[note]".
+void logNote(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+// Development detail; the playtest build writes none of it.
+#ifdef NFSC_PLAYTEST
+inline void logInfo(const char*, ...) __attribute__((format(printf, 1, 2)));
+inline void logInfo(const char*, ...) {}
+#else
 void logInfo(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+#endif
 void logError(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 
 // Logs, flushes and terminates the process.

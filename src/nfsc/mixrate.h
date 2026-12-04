@@ -5,7 +5,7 @@
 
 namespace nfsc { namespace mixrate {
 
-// Main thread, before guest code runs: the mixer runs at mix_rate (nfscvita.cfg, 24000 by default).
+// Main thread, before guest code runs: the mixer runs at 24000 Hz.
 void install();
 
 }}

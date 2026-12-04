@@ -50,7 +50,7 @@ std::vector<uint32_t> s_plan;
 bool shadowOn()
 {
     if (s_shadow < 0)
-        s_shadow = pf::Config::getBool("shadow_fatline", false) ? 1 : 0;
+        s_shadow = pf::Config::devBool("shadow_fatline", false) ? 1 : 0;
     return s_shadow != 0;
 }
 

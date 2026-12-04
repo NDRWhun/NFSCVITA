@@ -34,8 +34,12 @@ public:
 
     explicit Group(const char* key) : key_(key) {}
 
-    // The switch is on and no call of this group is being compared.
+    // The switch is on and no call of this group is being compared. Never in the playtest build.
+#ifdef NFSC_PLAYTEST
+    constexpr bool active() const { return false; }
+#else
     bool active();
+#endif
 
     // A call of this group is being compared (its translated or native run is in progress).
     bool running() const { return running_; }

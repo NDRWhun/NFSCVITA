@@ -192,6 +192,9 @@ void  patcherHostFree(void*, void* mem)       { free(mem); }
 // the GPU's completion time of its frame.
 uint32_t s_lastCallbackStart = 0;
 uint32_t s_lastCallbackEnd = 0;
+// The vblank count the last shown frame was due at.
+bool     s_slotValid = false;
+uint16_t s_slotVcount = 0;
 uint32_t s_secondLastCallbackEnd = 0;
 bool     s_lastStartWasGpuDone = false;
 
@@ -287,9 +290,21 @@ void displayCallback(const void* data)
         sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND);
     }
     const uint32_t vblanks = display->vblanks ? display->vblanks : 1;
-    // The vblank that shows the buffer and vblanks - 1 more: the next buffer shows vblanks after this one, also after
-    // a late frame (a multi wait would count from its own previous call).
-    for (uint32_t i = 0; i < vblanks; ++i)
+    // The frames keep a fixed cadence of slots vblanks apart. The vblank that shows the buffer; a frame that came one
+    // vblank after its slot keeps the cadence (the next frame may show one vblank after it, in its own slot, and the
+    // display queue slot and buffer free on time), a later one starts a new cadence from itself. The vblank count is
+    // 16 bits and wraps about every 18 minutes, so counts are compared as 16-bit differences.
+    sceDisplayWaitVblankStart();
+    const uint16_t shown = uint16_t(sceDisplayGetVcount());
+    uint16_t slot = s_slotValid ? uint16_t(s_slotVcount + vblanks) : shown;
+    const int16_t late = int16_t(uint16_t(shown - slot));
+    if (late < 0 || late > 1)
+        slot = shown;
+    s_slotVcount = slot;
+    s_slotValid = true;
+    // Returns once the vblank before the next slot has begun: the next buffer, set after this, shows in the slot.
+    const uint16_t due = uint16_t(slot + vblanks - 1);
+    while (int16_t(uint16_t(uint16_t(sceDisplayGetVcount()) - due)) < 0)
         sceDisplayWaitVblankStart();
     if (perfOn)
     {
@@ -822,6 +837,7 @@ void Device::Impl::stepsEnd(bool frame, uint32_t end)
 // Render thread, after the perf lines of an interval (render_phases).
 void Device::Impl::logSteps()
 {
+    const LogDefer deferred;
     const StepStats& s = steps;
     const double n = s.frames ? double(s.frames) : 1.0;
     char line[1024];
@@ -1145,7 +1161,7 @@ bool Device::init()
         return false;
     }
 
-    m_impl->stepsOn = perf::enabled() && Config::getBool("render_phases", false);
+    m_impl->stepsOn = perf::enabled() && Config::devBool("render_phases", false);
     m_impl->frames.timeDraws(m_impl->stepsOn);
     if (m_impl->stepsOn)
         logInfo("gxm: render thread steps timed (render_phases=1)");
@@ -1257,20 +1273,9 @@ void Device::setGamma(float gamma)
     m_impl->gammaBits.store(bits);
 }
 
-Rect Device::windowRect(uint32_t width, uint32_t height)
+Rect Device::windowRect(uint32_t, uint32_t)
 {
-    static const bool stretch = Config::getBool("stretch", true);
-    if (stretch || !width || !height || (width == DisplayWidth && height == DisplayHeight))
-        return Rect{ 0, 0, DisplayWidth, DisplayHeight };
-    if (width * DisplayHeight > height * DisplayWidth)
-    {
-        const int h = int(DisplayWidth * height / width) & ~1;
-        const int y = (DisplayHeight - h) / 2;
-        return Rect{ 0, y, DisplayWidth, y + h };
-    }
-    const int w = int(DisplayHeight * width / height) & ~1;
-    const int x = (DisplayWidth - w) / 2;
-    return Rect{ x, 0, x + w, DisplayHeight };
+    return Rect{ 0, 0, DisplayWidth, DisplayHeight };
 }
 
 // ---- Direct3D frames -----------------------------------------------------------------------------------------------

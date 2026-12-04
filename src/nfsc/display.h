@@ -1,13 +1,11 @@
 #ifndef NFSC_DISPLAY_H_
 #define NFSC_DISPLAY_H_
 
-// Main_DisplayFrame (0x699230) on a guest thread of its own. With display_parallel=1 the game thread hands each
-// display call to that thread and waits for it, so the frame still runs in order: the display thread takes the
-// execution lock as the game thread would, with a copy of its registers, x87 state, host FPU mode, thread id, TLS
-// and last error, which return to the game thread with the call. display_core picks its core (default 2).
-// display_overlap=1 (race frames; 2: all frames) runs call N without the execution lock from the end of its MainLoop
-// frame beside the game thread's next frame, up to the barrier after that frame's sim flush; display_overlap=3 starts
-// it right after its own frame's sim flush and deferred updates instead.
+// Main_DisplayFrame (0x699230) on a guest thread of its own on core 2. The game thread hands each display call to
+// that thread and waits for it, so the frame still runs in order: the display thread takes the execution lock as the
+// game thread would, with a copy of its registers, x87 state, host FPU mode, thread id, TLS and last error, which
+// return to the game thread with the call. A race frame's call starts before MainLoop's FEManager::Update and runs
+// without the execution lock beside the rest of the frame, up to the barrier of the next frame's sim flush.
 
 #include "framephases.h"
 
@@ -23,10 +21,9 @@ void shutdown();
 bool overlapEnabled();
 // Game thread after each MainLoop frame: starts the display call the frame took for overlap.
 void frameEnd(const x86::CPU& cpu);
-// Game thread: with display_overlap=mode starts the frame's display call here, beside the rest of the frame (3: after
-// MainLoop's first flush, its barrier and the deferred updates; 4: after MainLoop's front end update).
-void startEarly(win32::WinApplication* app, x86::CPU& cpu, int mode);
-// With display_overlap=4: game thread, before MainLoop's FEManager::Update: starts the race
+// Game thread: starts the race frame's display call here, beside the rest of the frame.
+void startEarly(win32::WinApplication* app, x86::CPU& cpu);
+// Game thread, before MainLoop's FEManager::Update: starts the race
 // frame's display call there; true when it started. The display thread's front end layer (0x730cb0) and
 // FEngine::Render then wait until that FEManager::Update has run (or the game thread waits for the display call or
 // for the Direct3D layer, or 100 ms have passed).

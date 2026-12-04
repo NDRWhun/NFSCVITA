@@ -1460,6 +1460,7 @@ void Resolver::resolve(render::Frame& f)
         for (uint32_t i = 0; i < AlphaResultCount && length > 0 && length < int(sizeof(line)); ++i)
             length += snprintf(line + length, sizeof(line) - length, " %s %.1f", s_alphaNames[i],
                                double(m_alphaCounts[i]) / m_alphaFrames);
+        const pf::LogDefer deferred;
         pf::logInfo("%s", line);
         m_alphaFrames = 0;
         memset(m_alphaCounts, 0, sizeof(m_alphaCounts));

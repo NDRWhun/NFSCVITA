@@ -15,8 +15,10 @@
 
 namespace pf { namespace layers {
 
+#ifndef NFSC_PLAYTEST
 bool g_on = false;
 bool g_passTags = false;
+#endif
 std::atomic<uint8_t> g_layer{LayerGame};
 std::atomic<uint8_t> g_pass{PassOther};
 std::atomic<uint16_t> g_shim{0};
@@ -35,7 +37,7 @@ const char* const s_passNames[PassCount] = {
 const char* const s_countNames[CountCount] = {
     "compact draws", "native draws", "device draws", "run commits", "run scans", "run ops", "run uploads",
     "fx commits", "fx scans", "fx ops", "fx uploads", "fx begins", "fx saved", "fx sets", "fx sets same",
-    "fx sets skipped", "constants", "constant registers", "shims", "d3dx direct", "pow calls", "pow hits" };
+    "fx sets skipped", "constants", "constant registers", "shims", "d3dx direct" };
 
 uint32_t s_periodUs = 250;
 // Set from a display call's start to its end; the display thread's id.
@@ -207,12 +209,14 @@ int sampler(void*)
 
 void configure()
 {
-    g_on = pf::perf::enabled() && pf::Config::getBool("fx_profile", false);
-    g_passTags = g_on || pf::Config::getBool("watchdog_crumbs", false);
+#ifndef NFSC_PLAYTEST
+    g_on = pf::perf::enabled() && pf::Config::devBool("fx_profile", false);
+    g_passTags = g_on || pf::Config::devBool("watchdog_crumbs", false);
+#endif
     if (!g_on)
         return;
-    s_periodUs = uint32_t(std::max(50, std::min(5000, pf::Config::getInt("fx_profile_us", 250))));
-    int core = pf::Config::getInt("fx_profile_core", pf::cores::hasCore3() ? 3 : 1);
+    s_periodUs = uint32_t(std::max(50, std::min(5000, pf::Config::devInt("fx_profile_us", 250))));
+    int core = pf::Config::devInt("fx_profile_core", pf::cores::hasCore3() ? 3 : 1);
     if (core < 0 || core > 3 || (core == 3 && !pf::cores::hasCore3()))
         core = 1;
     for (std::atomic<uint32_t>& c : g_counts)

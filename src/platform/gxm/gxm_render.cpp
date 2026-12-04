@@ -503,11 +503,7 @@ bool FrameRenderer::init(SceGxmContext* context, SceGxmShaderPatcher* patcher, v
     m_context = context;
     m_patcher = patcher;
     m_main.context = context;
-    m_shadowFast = Config::getBool("shadow_gxm", false);
-    m_trilinear = Config::getBool("trilinear", true);
-    m_drawSort = std::min(2, std::max(0, Config::getInt("draw_sort", 1)));
-    logInfo("gxm: alpha-tested draws %s (draw_sort=%d)", m_drawSort == 2 ? "after opaque draws, opaque draws first"
-            : m_drawSort ? "after opaque draws" : "in game order", m_drawSort);
+    m_shadowFast = Config::devBool("shadow_gxm", false);
     m_textureHeap = new GpuHeap("gxm_textures", { SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW }, 16 * 1024 * 1024,
                                 SCE_GXM_MEMORY_ATTRIB_RW);
     m_bufferHeap = new GpuHeap("gxm_buffers", { SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW,
@@ -785,7 +781,7 @@ void FrameRenderer::waitFrame(uint32_t index)
     }
 }
 
-// gxm_list_handoff: a display call about to wait for the GPU lets the core-2 helper claim ranges; true when it did
+// Hand-off: a display call about to wait for the GPU lets the core-2 helper claim ranges; true when it did
 // (the caller marks the call running again after the wait).
 bool FrameRenderer::displayWaits()
 {
@@ -1606,8 +1602,7 @@ SceGxmTexture FrameRenderer::samplerTexture(const render::DrawState& s, uint32_t
     {
         if (sm.mip == render::MipNone)
             sceGxmTextureSetMipmapCount(&texture, 1);
-        sceGxmTextureSetMipFilter(&texture, sm.mip == render::MipLinear && m_trilinear
-                                            ? SCE_GXM_TEXTURE_MIP_FILTER_ENABLED : SCE_GXM_TEXTURE_MIP_FILTER_DISABLED);
+        sceGxmTextureSetMipFilter(&texture, sm.mip == render::MipLinear ? SCE_GXM_TEXTURE_MIP_FILTER_ENABLED : SCE_GXM_TEXTURE_MIP_FILTER_DISABLED);
         sceGxmTextureSetLodBias(&texture, uint32_t(std::min(63, std::max(0, int(LodBiasZero) + sm.lodBias))));
     }
     return texture;
@@ -1996,60 +1991,6 @@ uint64_t geometryBit(const void* vertices)
 
 }
 
-// Opaque draws first, then the rest, each in order, between barriers (other depth writes, draws not tested LESS,
-// EQUAL or LESSEQUAL, draws sampling the target); an opaque draw of geometry drawn earlier keeps its place.
-void FrameRenderer::opaqueFirst(const render::Frame& frame, const render::Target& target, uint32_t* order,
-                                uint32_t count)
-{
-    m_opaque.clear();
-    m_held.clear();
-    uint64_t held = 0;
-    uint32_t out = 0;
-    auto place = [&]() {
-        for (uint32_t i : m_opaque)
-            order[out++] = i;
-        for (uint32_t i : m_held)
-            order[out++] = i;
-        m_opaque.clear();
-        m_held.clear();
-        held = 0;
-    };
-    for (uint32_t n = 0; n < count; ++n)
-    {
-        const uint32_t index = order[n];
-        const render::DrawCall& d = frame.draws[index];
-        const SortClass c = sortClass(d, target);
-        const render::DrawState& s = d.state;
-        const bool tested = s.depthEnable && s.depthFunc >= 2 && s.depthFunc <= 4;
-        bool barrier = d.count && c == SortFixed && (!tested || s.depthWrite);
-        for (const render::TextureStorage* t : s.textures)
-            barrier = barrier || (t && (t == target.color || (t->depth && t->depth == target.depth)));
-        if (barrier)
-        {
-            place();
-            order[out++] = index;
-            continue;
-        }
-        bool again = false;
-        if (c == SortOpaque && (held & geometryBit(d.vertices)))
-        {
-            for (uint32_t h : m_held)
-            {
-                const render::DrawCall& e = frame.draws[h];
-                again = again || (e.vertices == d.vertices && e.indices == d.indices && e.count == d.count);
-            }
-        }
-        if (c == SortOpaque && !again)
-        {
-            m_opaque.push_back(index);
-            continue;
-        }
-        m_held.push_back(index);
-        held |= geometryBit(d.vertices);
-    }
-    place();
-}
-
 void FrameRenderer::sortScene(const render::Frame& frame, uint32_t scene)
 {
     const ScenePlan& p = m_plan[scene];
@@ -2058,11 +1999,9 @@ void FrameRenderer::sortScene(const render::Frame& frame, uint32_t scene)
     uint32_t* order = m_order.data() + p.firstOrder;
     const bool timed = perf::enabled();
     const uint32_t before = timed ? flushTransitions(frame, order, p.orderCount) : 0;
-    if (m_drawSort && p.depthUsed)
+    if (p.depthUsed)
     {
         const render::Target& target = frame.scenes[scene].target;
-        if (m_drawSort == 2)
-            opaqueFirst(frame, target, order, p.orderCount);
         m_held.clear();
         uint64_t held = 0;
         uint32_t out = 0;
@@ -2206,8 +2145,9 @@ void FrameRenderer::drawFrame(const render::Frame& frame, const SceGxmColorSurfa
         if (++s.frames == 300)
         {
             const double n = s.frames;
-            logInfo("perf: draw sort %s, per frame: largest scene %.0f draws, %.1f alpha-tested, HSR flush "
-                    "transitions %.1f -> %.1f; all scenes %.1f -> %.1f", m_drawSort ? "on" : "off", s.draws / n,
+            const LogDefer deferred;
+            logInfo("perf: draw sort, per frame: largest scene %.0f draws, %.1f alpha-tested, HSR flush "
+                    "transitions %.1f -> %.1f; all scenes %.1f -> %.1f", s.draws / n,
                     s.discards / n, s.before / n, s.after / n, s.allBefore / n, s.allAfter / n);
             s = SortStats();
         }
@@ -2296,7 +2236,6 @@ static_assert(std::atomic<uint64_t>::is_always_lock_free, "the claim word takes 
 const uint32_t WorkerHostMem = 16 * 1024;
 // Above guest threads, like the job workers: a helper preempted inside a range would hold up the render thread.
 const int ListWorkerPriority = Thread::PriorityHigh + 16;
-const int LowestUserPriority = 191;
 
 }
 
@@ -2360,8 +2299,7 @@ void FrameRenderer::initLists()
     std::vector<int> cores;
     if (cores::core3For(cores::UseGxm))
         cores.push_back(3);
-    if (Config::getBool("gxm_core2", true))
-        cores.push_back(2);
+    cores.push_back(2);
     for (size_t i = 0; i <= cores.size(); ++i)
     {
         Worker* w = new Worker();
@@ -2379,32 +2317,17 @@ void FrameRenderer::initLists()
     }
     m_jobsDone = new Semaphore("gxm_jobs_done", 0);
     m_wake = new Semaphore("gxm_wake", 0);
-    int core2Priority = Config::getInt("gxm_list_priority", ListWorkerPriority);
-    if (core2Priority < Thread::PriorityHigh || core2Priority > LowestUserPriority)
-    {
-        logError("gxm: gxm_list_priority %d is outside %d-%d, using %d", core2Priority, int(Thread::PriorityHigh),
-                 LowestUserPriority, ListWorkerPriority);
-        core2Priority = ListWorkerPriority;
-    }
-    m_raise = Config::getBool("gxm_list_raise", true);
-    // The hand-off replaces the lowered priority: the helper never changes priority.
-    m_handoff = Config::getBool("gxm_list_handoff", true);
-    if (m_handoff)
-    {
-        core2Priority = ListWorkerPriority;
-        m_displayOff = new Semaphore("gxm_display_off", 0);
-    }
+    // The core-2 helper hands off: it keeps its priority and claims ranges only while the display thread is off.
+    m_handoff = true;
+    m_displayOff = new Semaphore("gxm_display_off", 0);
     static const char* const names[] = { "gxm_list_core3", "gxm_list_core2" };
     for (size_t i = 1; i < m_workers.size(); ++i)
     {
         Worker* w = m_workers[i];
         const int core = cores[i - 1];
-        const int priority = core == 2 ? core2Priority : ListWorkerPriority;
-        if (priority > ListWorkerPriority)
-            w->priority = priority;
-        w->handoff = m_handoff && core == 2;
+        w->handoff = core == 2;
         w->perfName = core == 3 ? "list3" : "list2";
-        w->thread = new Thread(core == 3 ? names[0] : names[1], &workerEntry, w, priority, 64 * 1024,
+        w->thread = new Thread(core == 3 ? names[0] : names[1], &workerEntry, w, ListWorkerPriority, 64 * 1024,
                                Thread::Cpu0 << core);
         w->thread->start();
     }
@@ -2412,10 +2335,6 @@ void FrameRenderer::initLists()
     for (size_t i = 1; i < m_workers.size(); ++i)
     {
         snprintf(where + strlen(where), sizeof(where) - strlen(where), ", core %d", cores[i - 1]);
-        if (m_workers[i]->priority)
-            snprintf(where + strlen(where), sizeof(where) - strlen(where),
-                     m_raise ? " (priority %d, %d while the render thread waits for it)" : " (priority %d)",
-                     m_workers[i]->priority, ListWorkerPriority);
         if (m_workers[i]->handoff)
             snprintf(where + strlen(where), sizeof(where) - strlen(where), " (only while the display thread waits)");
     }
@@ -2511,21 +2430,11 @@ void FrameRenderer::runJobs(Worker& w)
     }
 }
 
-// Render thread, after its own ranges: waits until the count ranges of the frame are done. A lowered helper still in
-// its claim loop runs at ListWorkerPriority until then.
+// Render thread, after its own ranges: waits until the count ranges of the frame are done.
 perf::ListWait FrameRenderer::waitJobs(uint32_t count)
 {
     if (m_doneJobs.load(std::memory_order_seq_cst) >= count)
         return perf::ListNoWait;
-    perf::ListWait wait = perf::ListWaited;
-    for (Worker* w : m_workers)
-    {
-        if (m_raise && w->priority && w->active.load(std::memory_order_seq_cst))
-        {
-            w->raised = w->thread->setPriority(ListWorkerPriority);
-            wait = perf::ListRaised;
-        }
-    }
     while (m_doneJobs.load(std::memory_order_seq_cst) < count)
     {
         m_waiting.store(1, std::memory_order_seq_cst);
@@ -2538,15 +2447,7 @@ perf::ListWait FrameRenderer::waitJobs(uint32_t count)
         }
         m_jobsDone->wait();
     }
-    for (Worker* w : m_workers)
-    {
-        if (w->raised)
-        {
-            w->thread->setPriority(w->priority);
-            w->raised = false;
-        }
-    }
-    return wait;
+    return perf::ListWaited;
 }
 
 void FrameRenderer::displayCall(bool running)

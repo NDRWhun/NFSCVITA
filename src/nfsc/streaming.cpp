@@ -1,12 +1,18 @@
 // Track section activation. TrackStreamer::SectionLoadedCallback (0x79e780) activates a section as soon as its read
 // completes (among ServiceResourceLoading's file callbacks) when it is in the current streaming list, and
-// StartLoadingSections (0x7a5590) activates every loaded section of that list during a loading phase, so several
-// sections can be activated in one frame. The game's other build can leave them loaded instead
-// (NeedsGameStateActivation) and activate one per call of ServiceGameState: the first loaded one of the current
-// streaming list (GetSectionToActivate). The PC executable has that call compiled out; section_activate_per_frame=1
-// does the same natively. While World_Service calls ServiceGameState, the two calls leave their sections loaded and
-// each of those ServiceGameState calls activates one of them. The waits for the end of loading, ServiceGameState
-// calls from the loading screens and ServiceNonGameState once the world is no longer serviced activate all of them.
+// StartLoadingSections (0x7a5590) activates every loaded section of that list during a loading phase.
+//
+// An activation that SectionLoadedCallback starts in MainLoop's loading with no display call beside it (the deferred
+// file callbacks of the serial part) while the world is serviced runs natively, as ActivateSection and
+// LoadTempPermChunks do it, in steps: the set-up (split of the read block, perm copy), each chunk load of LoadChunks,
+// LoadChunks' fix-up tail, and the end (temporary chunks unloaded, read block freed, the section activated). Once the
+// frame's steps have taken 6 ms the rest waits for the next frame's serial part: the section stays loaded (status 3)
+// and the activation's counters are put back until the steps go on, so game code in between sees a section whose
+// activation has not begun, with some of its chunks loaded, as when sections load in parts across frames. Game code
+// that would see the difference first runs the rest at once (finishSteps): other chunk loads and unloads (their order
+// with the section's is kept), section unloads, memory decisions on the streaming pool, loading waits, other
+// activations, and TrackStreamer::HandleLoading from outside MainLoop; MainLoop's ServiceNonGameState waits for the
+// barrier while an activation is unfinished, and the deferred service and file callbacks wait a frame.
 
 #include "streaming.h"
 
@@ -16,15 +22,13 @@
 #include "guestcall.h"
 #include "overlap.h"
 
-#include <platform/config.h>
-#include <platform/log.h>
 #include <platform/perf.h>
+#include <platform/sync.h>
 #include <platform/time.h>
 #include <recomp.h>
 
-#include <algorithm>
 #include <atomic>
-#include <vector>
+#include <initializer_list>
 
 namespace nfsc
 {
@@ -39,6 +43,18 @@ void sub_7a2a90_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_7a81b0_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_79def0_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_7a7060_guest(win32::WinApplication* app, x86::CPU& cpu);
+// Guest functions the stepped activation calls (through their entries, as the game's code calls them).
+void sub_6ad870(win32::WinApplication* app, x86::CPU& cpu);
+void sub_699420(win32::WinApplication* app, x86::CPU& cpu);
+void sub_477230(win32::WinApplication* app, x86::CPU& cpu);
+void sub_699570(win32::WinApplication* app, x86::CPU& cpu);
+void sub_46cec0(win32::WinApplication* app, x86::CPU& cpu);
+void sub_699320(win32::WinApplication* app, x86::CPU& cpu);
+void sub_557f30(win32::WinApplication* app, x86::CPU& cpu);
+void sub_6a83a0(win32::WinApplication* app, x86::CPU& cpu);
+void sub_476d70(win32::WinApplication* app, x86::CPU& cpu);
+void sub_55a0b0(win32::WinApplication* app, x86::CPU& cpu);
+void sub_79a520(win32::WinApplication* app, x86::CPU& cpu);
 
 namespace native
 {
@@ -51,12 +67,9 @@ namespace streaming
 namespace
 {
 
-// TheTrackStreamer: sections +0, current streaming sections +0x330 (count +0x32C, at most 256).
+// TheTrackStreamer: sections +0.
 const x86::reg32 TrackStreamer = 0x00B70650;
 const x86::reg32 TsSections = 0x000;
-const x86::reg32 TsCurrentCount = 0x32C;
-const x86::reg32 TsCurrent = 0x330;
-const x86::reg32 MaxCurrent = 256;
 // Section records: in the current streaming list while +0x0B (a bit per streaming position) is set; status +0x0C,
 // 3 loaded.
 const x86::reg32 SecVisible = 0x0B;
@@ -67,7 +80,7 @@ const x86::reg32 StatusLoaded = 3;
 const x86::reg32 LoadedCallbackReturn = 0x0079e7bb;
 const x86::reg32 StartLoadingReturn = 0x007a560d;
 const x86::reg32 WorldServiceReturn = 0x007dcd3e;
-// Activations are left for ServiceGameState while World_Service called it this recently.
+// Activations run in steps while World_Service called ServiceGameState this recently.
 const uint32_t WorldServiceMs = 250;
 // Return addresses of the calls of the section unload (0x79e700) that free the least recently used section:
 // HandleMemoryAllocation's two and MakeSpaceInPool's.
@@ -106,17 +119,9 @@ std::atomic<uint32_t> s_unloadedKb{ 0 };
 std::atomic<uint32_t> s_jettisons{ 0 };
 std::atomic<uint32_t> s_makeSpace{ 0 };
 std::atomic<uint32_t> s_trackPeak{ 0 };
-std::atomic<uint32_t> s_waiting{ 0 };
 
-bool s_enabled = false;
-// Sections left loaded, in the order they were left, and the section table they belong to.
-std::vector<x86::reg32> s_pending;
-x86::reg32 s_table = 0;
 bool s_worldServiced = false;
 uint32_t s_worldServiceMs = 0;
-int s_blocking = 0;
-// ServiceGameState left its activation while a display call ran beside it.
-bool s_owed = false;
 
 bool worldServiced()
 {
@@ -145,92 +150,265 @@ bool unactivateAhead()
     return false;
 }
 
-bool leaves(x86::reg32 caller)
-{
-    return s_enabled && !s_blocking && (caller == LoadedCallbackReturn || caller == StartLoadingReturn) &&
-           worldServiced();
-}
+// ActivateSection: TrackStreamer's activated count +0x24, the activation depth the solid loader reads (0xa8ff90),
+// SetDuplicateTextureWarning's flag (0xa5e008), the section's read block +0x4c (size +0x54), +0x40 cleared, its number
+// (int16) +8. LoadTempPermChunks' allocation flags; LoadChunks skips its fix-up tail while HandleLoading allocates
+// (0xa995f8).
+const x86::reg32 TsActivated = 0x24;
+const x86::reg32 ActivationDepth = 0x00a8ff90;
+const x86::reg32 DuplicateWarning = 0x00a5e008;
+const x86::reg32 SecMemory = 0x4C;
+const x86::reg32 SecSize = 0x54;
+const x86::reg32 SecLoadedFrame = 0x40;
+const x86::reg32 SecNumber = 0x08;
+const x86::reg32 PermFlags = 0x2087;
+const x86::reg32 SkipFixUps = 0x00a995f8;
+// Return addresses of the calls the steps make, as in ActivateSection (0x79e670), LoadTempPermChunks (0x6adbc0) and
+// LoadChunks (0x6ad8f0).
+const x86::reg32 RetDuplicateOff = 0x0079e68e;
+const x86::reg32 RetDuplicateOn = 0x0079e6e5;
+const x86::reg32 RetNotify = 0x0079e6f6;
+const x86::reg32 RetCheck = 0x006adbed;
+const x86::reg32 RetPermSize = 0x006adbfc;
+const x86::reg32 RetTempSize = 0x006adc11;
+const x86::reg32 RetMalloc = 0x006adc36;
+const x86::reg32 RetCopy = 0x006adc46;
+const x86::reg32 RetClobber = 0x006adc4d;
+const x86::reg32 RetTempLoad = 0x006adc55;
+const x86::reg32 RetPermLoad = 0x006adc61;
+const x86::reg32 RetPermOnlyLoad = 0x006adc20;
+const x86::reg32 RetUnload = 0x006adc6c;
+const x86::reg32 RetFree = 0x006adc72;
+const x86::reg32 RetChunksCheck = 0x006ad906;
+const x86::reg32 RetTicker = 0x006ad915;
+const x86::reg32 RetChunk = 0x006ad91b;
+const x86::reg32 RetTailTicker = 0x006ad942;
 
-void leave(x86::reg32 section)
-{
-    if (s_pending.empty())
-        s_table = rc::ld32(TrackStreamer + TsSections);
-    if (std::find(s_pending.begin(), s_pending.end(), section) == s_pending.end())
-        s_pending.push_back(section);
-    s_waiting.store(uint32_t(s_pending.size()), std::memory_order_relaxed);
-}
+// The steps' time per frame.
+const uint32_t StepBudgetUs = 6000;
+// MainLoop's resource service or its deferred file callbacks are running.
+bool s_mainLoopLoading = false;
 
-// Drops the sections no longer left loaded: activated or unloaded since, or of a table that has gone.
-void prune()
+enum StepPhase { StepIdle, StepBegin, StepTempChunks, StepPermChunks, StepEnd };
+
+struct Steps
 {
-    if (rc::ld32(TrackStreamer + TsSections) != s_table)
+    StepPhase phase = StepIdle;
+    x86::reg32 streamer = 0;
+    x86::reg32 section = 0;
+    x86::reg32 memory = 0, size = 0;        // the read block
+    x86::reg32 perm = 0, permSize = 0;      // the perm block (the read block when nothing is temporary)
+    bool split = false;
+    x86::reg32 cursor = 0, end = 0;         // LoadChunks' walk
+    x86::reg32 duplicateWarning = 0;        // the flag before the activation
+    bool open = false;                      // the activation's counters are raised
+    int thread = 0;                         // the game thread, which alone runs the steps
+};
+Steps s_steps;
+// Inside a step's calls: the guards do nothing.
+bool s_inStep = false;
+// The frame's step budget ends at this time (while s_budgetOpen).
+uint32_t s_deadline = 0;
+bool s_budgetOpen = false;
+
+// callGuest with the return address the game's own call has.
+x86::CPU callAt(win32::WinApplication* app, x86::CPU& cpu, win32::MethodPtr function, x86::reg32 returnAddress,
+                x86::reg32 ecx, std::initializer_list<x86::reg32> arguments)
+{
+    x86::CPU guest = cpu;
+    guest.ecx = ecx;
+    guest.esp = ((cpu.esp - 0x100) & ~3u) - 4 * x86::reg32(arguments.size()) - 4;
+    x86::reg32 slot = guest.esp + 4;
+    for (x86::reg32 argument : arguments)
     {
-        s_pending.clear();
-        return;
+        rc::st32(slot, argument);
+        slot += 4;
     }
-    s_pending.erase(std::remove_if(s_pending.begin(), s_pending.end(),
-                                   [](x86::reg32 s) { return rc::ld32(s + SecStatus) != StatusLoaded; }),
-                    s_pending.end());
+    rc::st32(guest.esp, returnAddress);
+    function(app, guest);
+    if (guest.terminate)
+        cpu.terminate = true;
+    return guest;
 }
 
-void activate(win32::WinApplication* app, x86::CPU& cpu, x86::reg32 section)
+// The activation's counters as ActivateSection raises them at its start (open) and as they were before it (closed):
+// between two frames' steps game code sees them closed.
+void openCounters()
 {
-    display::barrier(app, cpu);
-    callGuest(app, cpu, &sub_79e670_guest, TrackStreamer, { section });
+    Steps& s = s_steps;
+    if (s.open)
+        return;
+    rc::st32(s.streamer + TsActivated, rc::ld32(s.streamer + TsActivated) + 1);
+    rc::st32(ActivationDepth, rc::ld32(ActivationDepth) + 1);
+    rc::st32(DuplicateWarning, 0);
+    s.open = true;
 }
 
-// GetSectionToActivate: the first section of the current streaming list that was left loaded; true when one was.
-bool activateOne(win32::WinApplication* app, x86::CPU& cpu)
+void closeCounters()
 {
-    prune();
-    const x86::reg32 count = std::min(rc::ld32(TrackStreamer + TsCurrentCount), MaxCurrent);
-    for (x86::reg32 i = 0; i < count && !s_pending.empty(); ++i)
+    Steps& s = s_steps;
+    if (!s.open)
+        return;
+    rc::st32(s.streamer + TsActivated, rc::ld32(s.streamer + TsActivated) - 1);
+    rc::st32(ActivationDepth, rc::ld32(ActivationDepth) - 1);
+    rc::st32(DuplicateWarning, s.duplicateWarning);
+    s.open = false;
+}
+
+// LoadChunks' start: its check of the chunk walk, then the walk.
+void startChunks(win32::WinApplication* app, x86::CPU& cpu, x86::reg32 memory, x86::reg32 size, StepPhase phase)
+{
+    Steps& s = s_steps;
+    callAt(app, cpu, &sub_6ad870, RetChunksCheck, cpu.ecx, { memory, size, s.section });
+    s.cursor = memory;
+    s.end = memory + size;
+    s.phase = phase;
+}
+
+// One step of the activation; false once it has ended.
+bool step(win32::WinApplication* app, x86::CPU& cpu)
+{
+    Steps& s = s_steps;
+    switch (s.phase)
     {
-        const x86::reg32 section = rc::ld32(TrackStreamer + TsCurrent + 4 * i);
-        const auto it = std::find(s_pending.begin(), s_pending.end(), section);
-        if (it == s_pending.end())
-            continue;
-        s_pending.erase(it);
-        s_waiting.store(uint32_t(s_pending.size()), std::memory_order_relaxed);
-        activate(app, cpu, section);
+    case StepBegin:
+    {
+        // LoadTempPermChunks up to its first LoadChunks.
+        callAt(app, cpu, &sub_6ad870, RetCheck, cpu.ecx, { s.memory, s.size, s.section });
+        const x86::reg32 permSize =
+            callAt(app, cpu, &sub_699420, RetPermSize, cpu.ecx, { 0, s.memory, s.size, 0, 0, 0 }).eax;
+        const x86::reg32 tempSize =
+            callAt(app, cpu, &sub_699420, RetTempSize, cpu.ecx, { 1, s.memory, s.size, 0, 0, 0 }).eax;
+        if (!tempSize)
+        {
+            s.split = false;
+            s.perm = s.memory;
+            s.permSize = s.size;
+            startChunks(app, cpu, s.memory, s.size, StepPermChunks);
+            return true;
+        }
+        s.split = true;
+        s.permSize = permSize;
+        s.perm = callAt(app, cpu, &sub_477230, RetMalloc, cpu.ecx, { permSize, PermFlags }).eax;
+        callAt(app, cpu, &sub_699420, RetCopy, cpu.ecx, { 0, s.memory, s.size, s.perm, 0, 0 });
+        callAt(app, cpu, &sub_699570, RetClobber, cpu.ecx, { s.memory, s.size });
+        startChunks(app, cpu, s.memory, s.size, StepTempChunks);
         return true;
     }
-    s_waiting.store(uint32_t(s_pending.size()), std::memory_order_relaxed);
+    case StepTempChunks:
+    case StepPermChunks:
+    {
+        if (s.cursor < s.end)
+        {
+            // One chunk: the ticker read, the chunk's loader (a failed load stores to address 0 in the game).
+            callAt(app, cpu, &sub_46cec0, RetTicker, cpu.ecx, {});
+            if (cpu.terminate)
+                return false;
+            if (!callAt(app, cpu, &sub_699320, RetChunk, cpu.ecx, { s.cursor }).eax)
+                x86::guestTrap(0x006ad922, "chunk loader failed in a stepped section activation");
+            s.cursor += rc::ld32(s.cursor + 4) + 8;
+            return true;
+        }
+        // LoadChunks' tail: the ticker and eFixUpTables unless HandleLoading allocates.
+        const bool temp = s.phase == StepTempChunks;
+        const x86::reg32 loadReturn = temp ? RetTempLoad : (s.split ? RetPermLoad : RetPermOnlyLoad);
+        if (!rc::ld8(SkipFixUps))
+        {
+            callAt(app, cpu, &sub_46cec0, RetTailTicker, cpu.ecx, {});
+            callAt(app, cpu, &sub_557f30, loadReturn, cpu.ecx, {});
+        }
+        if (temp)
+            startChunks(app, cpu, s.perm, s.permSize, StepPermChunks);
+        else
+            s.phase = StepEnd;
+        return true;
+    }
+    case StepEnd:
+    {
+        x86::reg32 memory = s.memory, size = s.size;
+        if (s.split)
+        {
+            callAt(app, cpu, &sub_6a83a0, RetUnload, cpu.ecx, { s.memory, s.size, s.section });
+            callAt(app, cpu, &sub_476d70, RetFree, cpu.ecx, { s.memory });
+            memory = s.perm;
+            size = s.permSize;
+        }
+        // ActivateSection after LoadTempPermChunks.
+        rc::st32(s.section + SecSize, size);
+        rc::st32(s.section + SecMemory, memory);
+        rc::st32(s.section + SecStatus, StatusActivated);
+        rc::st32(s.section + SecLoadedFrame, 0);
+        rc::st32(ActivationDepth, rc::ld32(ActivationDepth) - 1);
+        callAt(app, cpu, &sub_55a0b0, RetDuplicateOn, cpu.ecx, { 1 });
+        s.open = false;
+        s.phase = StepIdle;
+        const x86::reg32 number = x86::reg32(x86::sreg32(x86::sreg16(rc::ld16(s.section + SecNumber))));
+        callAt(app, cpu, &sub_79a520, RetNotify, s.streamer, { number, 1 });
+        return false;
+    }
+    case StepIdle:
+        break;
+    }
     return false;
 }
 
-// Every section left loaded that is still in the current streaming list, in the order they were left.
-void activateAll(win32::WinApplication* app, x86::CPU& cpu)
+// Runs steps until the activation ends, or (without force) until the budget's deadline once one step has run.
+void runSteps(win32::WinApplication* app, x86::CPU& cpu, bool force)
 {
-    prune();
-    std::vector<x86::reg32> sections;
-    sections.swap(s_pending);
-    s_waiting.store(0, std::memory_order_relaxed);
-    for (x86::reg32 section : sections)
-    {
-        if (!cpu.terminate && rc::ld8(section + SecVisible) && rc::ld32(section + SecStatus) == StatusLoaded)
-            activate(app, cpu, section);
-    }
-}
-
-// activateOne in the frame's serial part, counted as its loading work (load_budget_ms) and on the serial line.
-void activateOneTimed(win32::WinApplication* app, x86::CPU& cpu)
-{
-    const uint32_t start = pf::perf::now();
-    if (!activateOne(app, cpu))
+    Steps& s = s_steps;
+    if (s.phase == StepIdle)
         return;
-    const uint32_t spent = pf::perf::now() - start;
-    overlap::loadingWork(spent);
-    phases::loadPiece(phases::LoadActivation, spent);
+    openCounters();
+    bool more = true;
+    do
+    {
+        s_inStep = true;
+        more = step(app, cpu);
+        s_inStep = false;
+    }
+    while (more && !cpu.terminate && (force || int32_t(pf::perf::now() - s_deadline) < 0));
+    if (more)
+        closeCounters();
 }
 
-}
-
-void configure()
+// HandleLoading would go past the loading of its phase's sections (no section loading in a phase: the next phase,
+// FinishedLoading, unactivations, HandleMemoryAllocation): while an activation is unfinished, MainLoop's
+// ServiceNonGameState waits for it. With sections still loading it only starts reads and activates loaded sections.
+bool nonGameWaitsForSteps()
 {
-    s_enabled = pf::Config::getBool("section_activate_per_frame", false);
-    if (s_enabled)
-        pf::logInfo("streaming: track sections activated one per game frame");
+    return s_steps.phase != StepIdle && rc::ld32(TrackStreamer + TsPhase) != 0 &&
+           x86::sreg32(rc::ld32(TrackStreamer + TsLoadingCount)) <= 0;
+}
+
+// The frame's step budget: from now unless a budget is open (the serial part's).
+void openBudget()
+{
+    if (s_budgetOpen)
+        return;
+    s_deadline = pf::perf::now() + StepBudgetUs;
+    s_budgetOpen = true;
+}
+
+// ActivateSection's start; its steps run within the frame's budget.
+void beginSteps(win32::WinApplication* app, x86::CPU& cpu, x86::reg32 streamer, x86::reg32 section)
+{
+    Steps& s = s_steps;
+    s = Steps();
+    s.streamer = streamer;
+    s.section = section;
+    s.thread = pf::Thread::currentId();
+    s.memory = rc::ld32(section + SecMemory);
+    s.size = rc::ld32(section + SecSize);
+    s.duplicateWarning = rc::ld32(DuplicateWarning);
+    rc::st32(streamer + TsActivated, rc::ld32(streamer + TsActivated) + 1);
+    rc::st32(ActivationDepth, rc::ld32(ActivationDepth) + 1);
+    callAt(app, cpu, &sub_55a0b0, RetDuplicateOff, cpu.ecx, { 0 });
+    s.open = true;
+    s.phase = StepBegin;
+    openBudget();
+    runSteps(app, cpu, false);
+}
+
 }
 
 Counters counters()
@@ -241,27 +419,53 @@ Counters counters()
     c.jettisons = s_jettisons.load(std::memory_order_relaxed);
     c.makeSpace = s_makeSpace.load(std::memory_order_relaxed);
     c.trackPeakKb = s_trackPeak.load(std::memory_order_relaxed) / 1024;
-    c.waiting = s_waiting.load(std::memory_order_relaxed);
     return c;
-}
-
-void afterBarrier(win32::WinApplication* app, x86::CPU& cpu)
-{
-    if (!s_owed)
-        return;
-    s_owed = false;
-    if (!s_pending.empty() && !cpu.terminate)
-        activateOneTimed(app, cpu);
 }
 
 void deferredNonGameState(win32::WinApplication* app, x86::CPU& cpu)
 {
-    if (!s_nonGameWaiting || cpu.terminate)
+    if (!s_nonGameWaiting || cpu.terminate || nonGameWaitsForSteps())
         return;
     s_nonGameWaiting = false;
     const uint32_t start = pf::perf::now();
     callGuest(app, cpu, &native::sub_7a7e10, TrackStreamer, {});
     phases::loadPiece(phases::LoadNonGame, pf::perf::now() - start);
+}
+
+bool stepping()
+{
+    return s_steps.phase != StepIdle;
+}
+
+void continueSteps(win32::WinApplication* app, x86::CPU& cpu)
+{
+    if (!stepping() || cpu.terminate || pf::Thread::currentId() != s_steps.thread)
+        return;
+    const uint32_t start = pf::perf::now();
+    s_budgetOpen = false;
+    openBudget();
+    runSteps(app, cpu, false);
+    phases::loadPiece(phases::LoadSteps, pf::perf::now() - start);
+}
+
+void endSteps()
+{
+    s_budgetOpen = false;
+}
+
+void finishSteps(win32::WinApplication* app, x86::CPU& cpu)
+{
+    if (!stepping() || s_inStep || cpu.terminate || pf::Thread::currentId() != s_steps.thread)
+        return;
+    display::barrier(app, cpu);
+    const uint32_t start = pf::perf::now();
+    runSteps(app, cpu, true);
+    phases::loadPiece(phases::LoadForced, pf::perf::now() - start);
+}
+
+void mainLoopLoading(bool on)
+{
+    s_mainLoopLoading = on;
 }
 
 }
@@ -270,66 +474,76 @@ namespace native
 {
 
 // TrackStreamer::ActivateSection (thiscall: the section) loads the section's chunks, after the display overlap's
-// barrier. With section_activate_per_frame, the calls of SectionLoadedCallback and StartLoadingSections leave the
-// section loaded while the world is serviced.
+// barrier. SectionLoadedCallback's call in MainLoop's loading with no display call beside it runs in steps; any other
+// call first finishes an unfinished one (and returns when that was this section's).
 void sub_79e670(win32::WinApplication* app, x86::CPU& cpu)
 {
-    if (streaming::leaves(rc::ld32(cpu.esp)))
+    const x86::reg32 section = rc::ld32(cpu.esp + 4);
+    if (!streaming::s_inStep)
     {
-        streaming::leave(rc::ld32(cpu.esp + 4));
-        cpu.esp += 8;
-        return;
+        const bool unfinished = streaming::stepping() && streaming::s_steps.section == section;
+        // StartLoadingSections activates every loaded section of the streaming list: the game would find this one
+        // activated and pass it by, so the call is left out and the activation goes on in its steps.
+        if (unfinished && rc::ld32(cpu.esp) == streaming::StartLoadingReturn && streaming::worldServiced())
+        {
+            cpu.esp += 8;
+            return;
+        }
+        streaming::finishSteps(app, cpu);
+        if (cpu.terminate)
+            return;
+        if (unfinished)
+        {
+            cpu.esp += 8;
+            return;
+        }
+        if (rc::ld32(cpu.esp) == streaming::LoadedCallbackReturn && streaming::s_mainLoopLoading &&
+            streaming::worldServiced() && !display::concurrent() && !display::onDisplayThread(cpu) &&
+            rc::ld32(section + streaming::SecStatus) == streaming::StatusLoaded)
+        {
+            const x86::reg32 streamer = cpu.ecx;
+            streaming::beginSteps(app, cpu, streamer, section);
+            cpu.esp += 8;
+            return;
+        }
     }
     display::barrier(app, cpu);
     sub_79e670_guest(app, cpu);
 }
 
-// TrackStreamer::ServiceGameState; then, from World_Service, one section left loaded is activated (at MainLoop's next
-// first flush when a display call runs beside it); from the loading screens, all of them.
+// TrackStreamer::ServiceGameState; whether World_Service calls it (activations run in steps only then).
 void sub_7a85e0(win32::WinApplication* app, x86::CPU& cpu)
 {
     const bool world = rc::ld32(cpu.esp) == streaming::WorldServiceReturn;
+    if (!world)
+        streaming::finishSteps(app, cpu);
     sub_7a85e0_guest(app, cpu);
-    if (!streaming::s_enabled || cpu.terminate)
+    if (cpu.terminate)
         return;
     streaming::s_worldServiced = world;
     if (world)
         streaming::s_worldServiceMs = pf::ticksMs();
-    if (streaming::s_pending.empty())
-        return;
-    if (!world)
-        streaming::activateAll(app, cpu);
-    else if (display::concurrent())
-        streaming::s_owed = true;
-    else
-        streaming::activateOneTimed(app, cpu);
 }
 
 // TrackStreamer::WaitForCurrentLoadingToComplete (BlockUntilLoadingComplete, MakeSpaceInPool, ...) runs the loading
-// until every section of the current streaming list is activated: the sections left loaded are activated first, and
-// none is left during the wait.
+// until every section of the current streaming list is activated: an unfinished activation is finished first.
 void sub_7a7e30(win32::WinApplication* app, x86::CPU& cpu)
 {
-    if (!streaming::s_enabled)
-    {
-        sub_7a7e30_guest(app, cpu);
-        return;
-    }
-    ++streaming::s_blocking;
-    streaming::activateAll(app, cpu);
+    streaming::finishSteps(app, cpu);
     sub_7a7e30_guest(app, cpu);
-    --streaming::s_blocking;
 }
 
-// TrackStreamer::ServiceNonGameState (every MainLoop frame and loading screen step): once World_Service no longer
-// calls ServiceGameState, the sections left loaded are activated first. MainLoop's call beside a running display call
-// whose HandleLoading would unactivate a section runs at the frame's barrier instead.
+// TrackStreamer::ServiceNonGameState (every MainLoop frame and loading screen step). MainLoop's call beside a running
+// display call whose HandleLoading would unactivate a section runs at the frame's barrier instead.
 void sub_7a7e10(win32::WinApplication* app, x86::CPU& cpu)
 {
     if (rc::ld32(cpu.esp) == streaming::MainLoopNonGameReturn)
     {
-        if (display::concurrent() && !display::onDisplayThread(cpu) &&
-            (streaming::s_nonGameWaiting || streaming::unactivateAhead()))
+        // While an activation is unfinished MainLoop's call waits for the barrier too when HandleLoading would go
+        // past its phase's loading, and there until the activation has ended.
+        if (!display::onDisplayThread(cpu) &&
+            (streaming::nonGameWaitsForSteps() ||
+             (display::concurrent() && (streaming::s_nonGameWaiting || streaming::unactivateAhead()))))
         {
             streaming::s_nonGameWaiting = true;
             cpu.esp += 4;
@@ -337,8 +551,10 @@ void sub_7a7e10(win32::WinApplication* app, x86::CPU& cpu)
         }
         streaming::s_nonGameWaiting = false;
     }
-    if (streaming::s_enabled && !streaming::s_pending.empty() && !streaming::worldServiced())
-        streaming::activateAll(app, cpu);
+    else
+    {
+        streaming::finishSteps(app, cpu);
+    }
     sub_7a7e10_guest(app, cpu);
 }
 
@@ -346,6 +562,7 @@ void sub_7a7e10(win32::WinApplication* app, x86::CPU& cpu)
 // frees the least recently used section.
 void sub_79e700(win32::WinApplication* app, x86::CPU& cpu)
 {
+    streaming::finishSteps(app, cpu);
     const x86::reg32 caller = rc::ld32(cpu.esp);
     for (x86::reg32 address : streaming::UnloadReturns)
     {
@@ -376,6 +593,7 @@ void sub_7a81b0(win32::WinApplication* app, x86::CPU& cpu)
 {
     streaming::s_makeSpace.fetch_add(1, std::memory_order_relaxed);
     display::barrier(app, cpu);
+    streaming::finishSteps(app, cpu);
     sub_7a81b0_guest(app, cpu);
 }
 
@@ -391,6 +609,7 @@ void sub_7a7060(win32::WinApplication* app, x86::CPU& cpu)
     if (audioupdate::handOver(app, cpu, &sub_7a7060))
         return;
     audioupdate::barrier(app, cpu);
+    streaming::finishSteps(app, cpu);
     if (display::concurrent() && !display::onDisplayThread(cpu) &&
         !streaming::s_displayTrackPool.load(std::memory_order_relaxed) &&
         !overlap::heapFreesPending(streaming::TrackPoolNumber))

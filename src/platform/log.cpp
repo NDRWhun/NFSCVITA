@@ -1,10 +1,12 @@
 #include <platform/log.h>
 #include <platform/sync.h>
 #include <platform/watchdog.h>
+#include <nfsc_build.h>
 #include <psp2/io/fcntl.h>
 #include <psp2/kernel/clib.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
+#include <psp2/rtc.h>
 #include <algorithm>
 #include <atomic>
 #include <cstdarg>
@@ -21,6 +23,8 @@ static const char* s_logPath = nullptr;
 static SceUID      s_logMutex = -1;
 static std::atomic<SceUID> s_logFile{-1};
 static bool        s_console = false;
+// Version, build and the local time logInit ran: the first log line and the head of every freeze and crash report.
+static char        s_session[128] = "NFSCVITA " NFSC_VERSION_TEXT " (" NFSC_VERSION ", build " NFSC_BUILD_ID ")";
 
 static const SceUInt LockTimeoutUs = 2000000;
 static std::atomic<bool> s_lockTimedOut{false};
@@ -45,6 +49,12 @@ static LwMutex*    s_queueLock = nullptr;
 static Semaphore*  s_queueReady = nullptr;
 static Thread*     s_writer = nullptr;
 static bool        s_async = false;              // under s_queueLock
+// logStartDeferWriter: the queue and writer exist, but only the lines of threads inside a LogDefer scope are queued,
+// and the writer writes them one line a write, as the synchronous mode does. Host thread ids of the open scopes.
+static std::atomic<bool> s_lineWrites{false};
+static const int   DeferSlots = 8;
+static std::atomic<int> s_deferIds[DeferSlots];
+static std::atomic<int> s_deferOpen{0};
 static uint32_t nowMs()
 {
     return uint32_t(sceKernelGetProcessTimeWide() / 1000);
@@ -184,8 +194,19 @@ static bool drainQueue(char* batch, uint32_t size, uint32_t maxBatches)
                 s_dropLines = s_dropBytes = 0;
             }
         }
-        // Whole lines, at most WriteChunk bytes per write, like the synchronous mode's writes.
-        if (n == WriteChunk)
+        // Whole lines, at most WriteChunk bytes per write; the deferred lines' writer alone: one line per write.
+        if (s_lineWrites)
+        {
+            for (uint32_t i = 0; i < n; ++i)
+            {
+                if (batch[i] == '\n')
+                {
+                    n = i + 1;
+                    break;
+                }
+            }
+        }
+        else if (n == WriteChunk)
         {
             uint32_t cut = 0;
             for (uint32_t i = 0; i < WriteChunk; ++i)
@@ -251,13 +272,13 @@ static int writerEntry(void*)
 // log_async: queues the line and wakes the writer; false when the queue is off (the caller writes the line). A full
 // queue never makes the caller wait: the line is counted and the writer notes the count in the log. The caller never
 // writes to the file itself.
-static bool enqueue(const char* text, int length)
+static bool enqueue(const char* text, int length, bool deferred)
 {
     if (!s_queueLock)
         return false;
     {
         LwLockGuard guard(*s_queueLock);
-        if (!s_async)
+        if (!s_async && !deferred)
             return false;
         if (s_queueUsed + uint32_t(length) <= QueueBytes)
         {
@@ -281,6 +302,46 @@ static bool enqueue(const char* text, int length)
     return true;
 }
 
+// Whether the calling thread is inside a LogDefer scope (once logStartDeferWriter has run).
+static std::atomic<bool> s_deferOn{false};
+static bool deferredHere()
+{
+    if (!s_deferOpen.load(std::memory_order_acquire) || !s_deferOn.load(std::memory_order_acquire))
+        return false;
+    const int self = sceKernelGetThreadId();
+    for (int i = 0; i < DeferSlots; ++i)
+    {
+        if (s_deferIds[i].load(std::memory_order_relaxed) == self)
+            return true;
+    }
+    return false;
+}
+
+LogDefer::LogDefer()
+{
+    if (!s_deferOn.load(std::memory_order_acquire))
+        return;
+    const int self = sceKernelGetThreadId();
+    for (int i = 0; i < DeferSlots; ++i)
+    {
+        int expected = 0;
+        if (s_deferIds[i].compare_exchange_strong(expected, self, std::memory_order_acq_rel))
+        {
+            m_slot = i;
+            s_deferOpen.fetch_add(1, std::memory_order_acq_rel);
+            return;
+        }
+    }
+}
+
+LogDefer::~LogDefer()
+{
+    if (m_slot < 0)
+        return;
+    s_deferIds[m_slot].store(0, std::memory_order_release);
+    s_deferOpen.fetch_sub(1, std::memory_order_acq_rel);
+}
+
 static void writeLine(const char* level, const char* fmt, va_list args)
 {
     char buffer[1024];
@@ -295,7 +356,7 @@ static void writeLine(const char* level, const char* fmt, va_list args)
     buffer[len] = 0;
     s_statLines.fetch_add(1, std::memory_order_relaxed);
 
-    if (enqueue(buffer, len))
+    if (enqueue(buffer, len, deferredHere()))
         return;
     // A writer stuck with the lock does not stop the others: after the timeout the line is written without it.
     const bool locked = lockLog();
@@ -306,14 +367,24 @@ static void writeLine(const char* level, const char* fmt, va_list args)
 
 void logInit(const char* logFilePath)
 {
+    SceDateTime now;
+    if (sceRtcGetCurrentClockLocalTime(&now) >= 0)
+        snprintf(s_session, sizeof(s_session), "NFSCVITA %s (%s, build %s), session %04u-%02u-%02u %02u:%02u:%02u",
+                 NFSC_VERSION_TEXT, NFSC_VERSION, NFSC_BUILD_ID, unsigned(now.year), unsigned(now.month),
+                 unsigned(now.day), unsigned(now.hour), unsigned(now.minute), unsigned(now.second));
     s_logMutex = sceKernelCreateMutex("log",0, 0, nullptr);
     if (logFilePath)
     {
         snprintf(s_logPathBuffer, sizeof(s_logPathBuffer), "%s", logFilePath);
         s_logPath = s_logPathBuffer;
     }
+    // Each start begins a new log: the old one is removed first, as SCE_O_TRUNC beside SCE_O_APPEND leaves the file
+    // as it was and every run would be added to it.
     if (s_logPath)
-        s_logFile.store(sceIoOpen(s_logPath, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC | SCE_O_APPEND, 0666));
+    {
+        sceIoRemove(s_logPath);
+        s_logFile.store(sceIoOpen(s_logPath, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0666));
+    }
 }
 
 void logSetConsole(bool enabled)
@@ -321,10 +392,8 @@ void logSetConsole(bool enabled)
     s_console = enabled;
 }
 
-void logSetAsync(bool enabled)
+static void startWriter()
 {
-    if (!enabled || s_queueLock)
-        return;
     s_queue = new char[QueueBytes];
     s_queueReady = new Semaphore("log_queued", 0);
     s_queueLock = new LwMutex("log_queue");
@@ -332,9 +401,28 @@ void logSetAsync(bool enabled)
     // (writer on core 3 at priority 96, then 64). It sleeps in its waits and file writes and needs little CPU.
     s_writer = new Thread("log_writer", &writerEntry, nullptr, Thread::PriorityNormal, 16 * 1024, Thread::CpuAll);
     s_writer->start();
+}
+
+void logStartDeferWriter()
+{
+    // With log_async every line is queued already.
+    if (s_queueLock)
+        return;
+    s_lineWrites = true;
+    startWriter();
+    s_deferOn.store(true, std::memory_order_release);
+}
+
+void logSetAsync(bool enabled)
+{
+    if (!enabled || s_async)
+        return;
+    if (!s_queueLock)
+        startWriter();
     {
         LwLockGuard guard(*s_queueLock);
         s_async = true;
+        s_lineWrites = false;
     }
     logInfo("log: lines written by a thread of their own on cores 0-2, at most %u bytes a write (log_async=1)",
             WriteChunk);
@@ -368,9 +456,15 @@ int logMutexId()
     return s_logMutex;
 }
 
+const char* logSession()
+{
+    return s_session;
+}
+
 void logShutdown()
 {
     // Lines queued from now on are written by their callers; those queued before go first.
+    s_deferOn.store(false, std::memory_order_release);
     if (s_queueLock)
     {
         LwLockGuard guard(*s_queueLock);
@@ -408,6 +502,15 @@ void logDebug(const char* fmt, ...)
 #endif
 }
 
+void logNote(const char* fmt, ...)
+{
+    va_list args;
+    va_start(args, fmt);
+    writeLine("note", fmt, args);
+    va_end(args);
+}
+
+#ifndef NFSC_PLAYTEST
 void logInfo(const char* fmt, ...)
 {
     va_list args;
@@ -415,6 +518,7 @@ void logInfo(const char* fmt, ...)
     writeLine("info", fmt, args);
     va_end(args);
 }
+#endif
 
 void logError(const char* fmt, ...)
 {

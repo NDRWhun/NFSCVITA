@@ -38,7 +38,7 @@ const unsigned MaxReports = 16;
 
 bool walkShadow()
 {
-    static const bool s_on = pf::Config::getBool("shadow_hudwalk", false);
+    static const bool s_on = pf::Config::devBool("shadow_hudwalk", false);
     return s_on;
 }
 

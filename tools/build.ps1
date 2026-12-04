@@ -1,7 +1,7 @@
 # One-step build of the VPK: finds the game, regenerates the recompiled code when needed, configures and builds.
 # Usage: tools/build.ps1 [-Game <the game folder>] [-Config Release|Debug] [-Clean] [-Reconfigure] [-Jobs N]
 #                        [-Regenerate] [-Compiler gcc|clang] [-NoLto] [-PgoGenerate] [-PgoUse <profile>[,<profile>...]]
-#                        [-RenderCheck] [-Census] [-Generator <generate.py options>]
+#                        [-RenderCheck] [-Census] [-Playtest] [-Generator <generate.py options>]
 # The game folder (with NFSC.exe) comes from -Game, then NFSC_GAME_DIR, then the folder used last time; it is
 # remembered for the next run. Code is generated again when the executable or the recompiler changed, or with
 # -Regenerate, which also runs discovery again instead of taking it from .gencache. Only what changed is rebuilt.
@@ -12,7 +12,9 @@
 # nfsc.gcov files from instrumented runs (build-<config>-pgo). -RenderCheck builds the render check build (native
 # renderer calls compared with the translated code's, not for timing) into build-<config>[-clang]-check.
 # -Census makes the display census build (NFSC_CENSUS_ACCESS) in build-<config>...-census, with a 220 MB guest heap
-# so its larger code and tables fit. -Generator passes options to the generator, separated by spaces or commas
+# so its larger code and tables fit. -Playtest makes the playtest build (NFSC_PLAYTEST: no development tooling,
+# nfscvita.cfg limited to the player keys) into build-<config>...-playtest, output NFSCVITA-<version>.vpk; it combines
+# with -PgoUse, not with -PgoGenerate, -RenderCheck or -Census. -Generator passes options to the generator, separated by spaces or commas
 # (comparison builds: -Generator '--partial-reads --alias-cpu'; generate.py --help lists them); a change regenerates.
 param(
     [string]$Game,
@@ -27,9 +29,11 @@ param(
     [string[]]$PgoUse,
     [switch]$RenderCheck,
     [switch]$Census,
+    [switch]$Playtest,
     [string]$Generator
 )
 if ($RenderCheck -and ($PgoGenerate -or $PgoUse)) { throw '-RenderCheck excludes the PGO builds' }
+if ($Playtest -and ($PgoGenerate -or $RenderCheck -or $Census)) { throw '-Playtest excludes -PgoGenerate, -RenderCheck and -Census' }
 if ($NoLto -and $Compiler -ne 'clang') { throw '-NoLto needs -Compiler clang' }
 if ($PgoGenerate -and $PgoUse) { throw '-PgoGenerate and -PgoUse exclude each other' }
 if ($PgoUse -and $Compiler -eq 'clang' -and $PgoUse.Count -ne 1) { throw '-PgoUse with clang takes one merged .profdata' }
@@ -47,6 +51,7 @@ if ($Compiler -eq 'clang') { $suffix = if ($PgoGenerate) { '-pgogen' } else { '-
 else { $suffix = if ($PgoGenerate) { '-gcov' } elseif ($PgoUse) { '-pgo' } else { '' } }
 if ($RenderCheck) { $suffix += '-check' }
 if ($Census) { $suffix += '-census' }
+if ($Playtest) { $suffix += '-playtest' }
 $build = Join-Path $repo "build-$($Config.ToLower())$suffix"
 $generated = Join-Path $repo 'src/nfsc/generated'
 $exeName = 'NFSC.exe'
@@ -102,6 +107,7 @@ $compilerOptions = @("-DNFSC_COMPILER=$Compiler", "-DNFSC_PGO_GENERATE=$(if ($Pg
                      "-DNFSC_PGO_USE=$($PgoUse -join ';')",
                      "-DNFSC_RENDER_CHECK=$(if ($RenderCheck) { 'ON' } else { 'OFF' })",
                      "-DNFSC_CENSUS_ACCESS=$(if ($Census) { 'ON' } else { 'OFF' })",
+                     "-DNFSC_PLAYTEST=$(if ($Playtest) { 'ON' } else { 'OFF' })",
                      "-DNFSC_GUEST_HEAP_MIB=$(if ($Census) { '220' } else { '232' })")
 if ($Compiler -eq 'clang') {
     $compilerOptions += "-DNFSC_LTO=$(if ($NoLto) { 'OFF' } else { 'ON' })"
@@ -122,4 +128,5 @@ if ($Reconfigure -or -not (Test-Path (Join-Path $build 'build.ninja')) -or $opti
 
 cmake --build $build --parallel $Jobs
 if ($LASTEXITCODE -ne 0) { throw 'build failed' }
-Write-Host "Output: $(Join-Path $build 'NFSCVITA.vpk')"
+$vpk = Get-ChildItem $build -Filter 'NFSCVITA*.vpk' | Sort-Object LastWriteTime | Select-Object -Last 1
+Write-Host "Output: $(if ($vpk) { $vpk.FullName } else { Join-Path $build 'NFSCVITA.vpk' })"
