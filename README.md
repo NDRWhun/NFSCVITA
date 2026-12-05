@@ -32,7 +32,9 @@
 
 ## Requirements
 
-- Need for Speed Carbon for PC, **version 1.4** (your own copy)
+- Need for Speed Carbon for PC, **US Collector's Edition, patched to version 1.4** (your own copy). The 1.4 patch
+  updates game data as well as the exe, so it must be installed; replacing only `NFSC.exe` is not enough. Other
+  editions and regions are untested.
 - The game's `NFSC.exe` must be unprotected, with the SHA-256
   `baaaaec33873d4ba7e4dbae6a5212049ffdcf9679a35d865d7625b4189952fd3`
 - PS Vita with HENkaku / Ensō and [VitaShell](https://github.com/TheOfficialFloW/VitaShell)
