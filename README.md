@@ -114,7 +114,6 @@ Open an [issue](../../issues) and attach:
 - Not a steady 30 fps: races and free roam average about 29.7 fps with about a quarter of the frames late. Short hitches
   remain while the world streams in.
 - Large police pursuits can drop to 15-20 fps.
-- Some larger career cutscenes can hang while loading.
 
 ## Build
 
