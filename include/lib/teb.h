@@ -18,6 +18,7 @@ static const x86::reg32 LastError       = 0x034;
 static const x86::reg32 TlsSlots        = 0xe10;    // TlsSlotCount dwords
 static const x86::reg32 TlsSlotCount    = 64;
 static const x86::reg32 LastShimCall    = 0xfe8;    // host word: guest return address of the last shim call
+static const x86::reg32 HostFrontEnd    = 0xfec;    // host word: the thread's holds of the front end lock (lib/winapp.h)
 // Host pointers get 8-byte slots, so they fit on 64-bit hosts too.
 static const x86::reg32 HostLock        = 0xff0;    // Mutex* of the execution context, null while running without it
 static const x86::reg32 HostControl     = 0xff8;    // ThreadControl* of the host thread (lib/scheduler.h)

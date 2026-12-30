@@ -113,8 +113,6 @@ const x86::reg32 FlowRacing = 6;
 const int ModeReads = 3;
 // display_census=4: conflicts of overlapped display calls (census build).
 const int ModeOverlap = 4;
-// display_census=5: conflicts of audio updates on the audio thread (census build, audio_parallel).
-const int ModeAudio = 5;
 #ifdef NFSC_CENSUS_ACCESS
 // Conflicting lines logged when first seen.
 const uint32_t LoggedConflicts = 64;
@@ -178,7 +176,6 @@ void mallocAllocated(x86::reg32 block, x86::reg32 size, x86::reg32 site, x86::re
         s_mallocSites[line] = code;
 }
 uint32_t s_displayMarker = 0;
-uint32_t s_audioMarker = 0;
 uint32_t s_conflictWindows = 0;
 uint32_t s_logged = 0;
 bool s_overlapActive = false;
@@ -545,7 +542,7 @@ void writeReportFile()
     pf::logInfo("census: %u samples written to %s", s_samples, s_path.c_str());
 }
 
-// display_census=4 and 5: the conflicting lines, grouped by container, with the overlapped calls that saw them.
+// display_census=4: the conflicting lines, grouped by container, with the overlapped calls that saw them.
 void writeConflicts()
 {
 #ifdef NFSC_CENSUS_ACCESS
@@ -556,15 +553,9 @@ void writeConflicts()
         return;
     }
     pf::LwLockGuard guard(s_allocationLock);
-    if (s_mode == ModeAudio)
-        fprintf(file, "# audio update conflicts: %u updates on the audio thread, %u with conflicts; 1 KB lines the "
-                "audio thread's game code read and the game thread's game code wrote during the same update (even "
-                "updates), or the other way round (odd updates; writer: audio thread, reader: game thread) (host code "
-                "is not seen)\n", s_windows, s_conflictWindows);
-    else
-        fprintf(file, "# display overlap conflicts: %u overlapped calls, %u with conflicts; 1 KB lines the display "
-                "thread's game code read and the game thread's game code wrote during the same call (host code is not "
-                "seen)\n", s_windows, s_conflictWindows);
+    fprintf(file, "# display overlap conflicts: %u overlapped calls, %u with conflicts; 1 KB lines the display "
+            "thread's game code read and the game thread's game code wrote during the same call (host code is not "
+            "seen)\n", s_windows, s_conflictWindows);
     fprintf(file, "# host code: rc::censusMarking at 0x%08x (writer and reader: first host code to write or read the "
             "region's first line in an overlapped call)\n",
             unsigned(reinterpret_cast<uintptr_t>(&rc::censusMarking)));
@@ -606,7 +597,7 @@ void writeConflicts()
 
 void configure(const char* path)
 {
-    s_mode = std::max(0, std::min(ModeAudio, pf::Config::getInt("display_census", 0)));
+    s_mode = std::max(0, std::min(ModeOverlap, pf::Config::getInt("display_census", 0)));
 #ifndef NFSC_CENSUS_ACCESS
     if (s_mode >= ModeReads)
     {
@@ -614,18 +605,13 @@ void configure(const char* path)
         s_mode = 0;
     }
 #endif
-    if (s_mode == ModeAudio && pf::Config::getInt("audio_parallel", 0) == 0)
-    {
-        pf::logError("census: display_census=5 needs audio_parallel=1 or 2");
-        s_mode = 0;
-    }
     if (!s_mode)
         return;
     s_interval = x86::reg32(std::max(1, pf::Config::getInt("display_census_interval", 120)));
     s_path = path;
     s_lines = win32::MemMap::endAddress() >> LineShift;
 #ifdef NFSC_CENSUS_ACCESS
-    if (s_mode == ModeOverlap || s_mode == ModeAudio)
+    if (s_mode == ModeOverlap)
     {
         const SceSize bytes = SceSize((5 * s_lines + 0xfffff) & ~size_t(0xfffff));
         const SceUID block = sceKernelAllocMemBlock("census_overlap", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, bytes, nullptr);
@@ -661,8 +647,8 @@ void configure(const char* path)
         }
         rc::setCensusMarking(true);
         g_tracking = true;
-        pf::logInfo("census: %s conflicts (mode %d), %u lines of %u bytes, report %s",
-                    s_mode == ModeAudio ? "audio update" : "overlap", s_mode, unsigned(s_lines), LineBytes, path);
+        pf::logInfo("census: overlap conflicts (mode %d), %u lines of %u bytes, report %s", s_mode, unsigned(s_lines),
+                    LineBytes, path);
         return;
     }
 #endif
@@ -702,7 +688,7 @@ void frameStart()
         return;
     ++s_frame;
     const bool racing = rc::ld32(GameFlowState) == FlowRacing;
-    if (s_mode == ModeOverlap || s_mode == ModeAudio)
+    if (s_mode == ModeOverlap)
     {
         if (s_wasRacing && !racing && s_windows)
             writeConflicts();
@@ -831,8 +817,8 @@ void endWindow()
                 pf::LwLockGuard guard(s_allocationLock);
                 container(x86::reg32(line << LineShift), where, sizeof(where));
             }
-            pf::logInfo("census: %s conflict in %s %u: line 0x%08x, %s", s_mode == ModeAudio ? "audio" : "overlap",
-                        s_mode == ModeAudio ? "update" : "call", s_windows, x86::reg32(line << LineShift), where);
+            pf::logInfo("census: overlap conflict in call %u: line 0x%08x, %s", s_windows,
+                        x86::reg32(line << LineShift), where);
         }
         if (s_conflicts[line] < 0xff)
             ++s_conflicts[line];
@@ -902,41 +888,6 @@ void frontEndWaited()
     if (s_mode == ModeOverlap && rc::g_censusReads == s_overlapReads &&
         s_frontEndFinished.load(std::memory_order_acquire))
         rc::g_censusReads = s_lateReads;
-#endif
-}
-
-void audioThreadStarted()
-{
-#ifdef NFSC_CENSUS_ACCESS
-    s_audioMarker = rc::censusThread();
-#endif
-}
-
-void audioStart()
-{
-#ifdef NFSC_CENSUS_ACCESS
-    if (s_mode != ModeAudio)
-        return;
-    const uint32_t mainMarker = rc::censusThread();
-    if (!s_audioMarker || mainMarker == s_audioMarker)
-    {
-        pf::logError("census: the game and audio threads share a thread marker (0x%08x); no conflict marks",
-                     mainMarker);
-        s_mode = 0;
-        return;
-    }
-    if (s_windows % 2 == 0)
-        startWindow(s_audioMarker, mainMarker);
-    else
-        startWindow(mainMarker, s_audioMarker);
-#endif
-}
-
-void audioEnd()
-{
-#ifdef NFSC_CENSUS_ACCESS
-    if (s_mode == ModeAudio)
-        endWindow();
 #endif
 }
 

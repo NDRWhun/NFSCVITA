@@ -72,9 +72,8 @@ bool readLine(FILE* file, char* line, int size, bool* tooLong)
 }
 
 #ifdef NFSC_PLAYTEST
-// The keys the playtest build takes: player preferences and the settings not yet verified on the device
-// (docs/settings.md).
-const char* const Players[] = { "rear_touch", "front_touch", "audio_parallel", "event_query_lag" };
+// The keys the playtest build takes: player preferences (docs/settings.md).
+const char* const Players[] = { "rear_touch", "front_touch" };
 
 bool forPlayers(const char* key)
 {

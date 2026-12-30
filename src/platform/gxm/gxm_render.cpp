@@ -84,6 +84,7 @@ const uint32_t SlotConstants = 512 * 1024;      // floats
 const uint32_t SlotScenes = 128;
 const uint32_t SlotViewports = 512;
 const uint32_t NotificationBase = 8;            // notification words 0..7 belong to the present path
+const uint32_t MaxSceneFlushes = 4;            // a frame, with its scenes within a render target's scenesPerFrame
 const unsigned int NoUnit = ~0u;                // a sampler the program does not read
 const uint32_t LodBiasZero = 31;                // texture LOD bias field for a bias of 0
 const uint32_t TextureReserveMb = 64;           // texture heap taken at start
@@ -2155,12 +2156,9 @@ void FrameRenderer::drawFrame(const render::Frame& frame, const SceGxmColorSurfa
     if (m_timeDraws)
         m_drawTimes.sorted = perf::now();
     const bool lists = recordLists(frame);
-    perf::frameMoment(frame.index, perf::MomentRecorded);
-    if (m_timeDraws)
-        m_drawTimes.recorded = perf::now();
-    if (m_shadowFast && ++m_fastFrames % 600 == 0)
-        logFastStats();
+    uint32_t flushes = 0;
 
+    // The scenes go to the GPU in order while the frame's later ranges are still being recorded.
     for (uint32_t i = 0; i < frame.sceneCount; ++i)
     {
         const ScenePlan& p = m_plan[i];
@@ -2193,30 +2191,52 @@ void FrameRenderer::drawFrame(const render::Frame& frame, const SceGxmColorSurfa
         }
         sceGxmBeginScene(m_context, 0, renderTarget(p.width, p.height), nullptr, nullptr, p.sync, p.color,
                          d ? &depth : nullptr);
-        bool recorded = lists && p.jobCount;
-        for (uint32_t j = 0; j < p.jobCount && recorded; ++j)
-            recorded = m_jobs[p.firstJob + j].ok;
-        if (recorded)
+        if (lists && p.jobCount)
         {
             for (uint32_t j = 0; j < p.jobCount; ++j)
             {
-                const int error = sceGxmExecuteCommandList(m_context, &m_jobs[p.firstJob + j].list);
-                if (error < 0)
-                    logError("gxm: sceGxmExecuteCommandList failed: 0x%08x", error);
+                const uint32_t index = p.firstJob + j;
+                if (!jobReady(index))
+                {
+                    // The vertices of the ranges so far are processed meanwhile.
+                    if (j && flushes < MaxSceneFlushes)
+                    {
+                        const int error = sceGxmMidSceneFlush(m_context, 0, nullptr, nullptr);
+                        if (error < 0)
+                            logError("gxm: sceGxmMidSceneFlush failed: 0x%08x", error);
+                        ++flushes;
+                    }
+                    finishJob(index);
+                }
+                Job& job = m_jobs[index];
+                if (job.ok)
+                {
+                    const int error = sceGxmExecuteCommandList(m_context, &job.list);
+                    if (error < 0)
+                        logError("gxm: sceGxmExecuteCommandList failed: 0x%08x", error);
+                    continue;
+                }
+                beginDirect(p);
+                for (uint32_t n = job.begin; n < job.end; ++n)
+                    draw(m_main, frame, m_order[n]);
             }
         }
         else
         {
-            sceGxmSetViewportEnable(m_context, SCE_GXM_VIEWPORT_ENABLED);
-            sceGxmSetRegionClip(m_context, SCE_GXM_REGION_CLIP_NONE, 0, 0, p.width - 1, p.height - 1);
-            sceGxmSetTwoSidedEnable(m_context, SCE_GXM_TWO_SIDED_DISABLED);
-            m_main.state.reset(p.scaleX, p.scaleY, p.depthUsed);
+            beginDirect(p);
             for (uint32_t n = 0; n < p.orderCount; ++n)
                 draw(m_main, frame, m_order[p.firstOrder + n]);
         }
         const bool last = i + 1 == frame.sceneCount;
         sceGxmEndScene(m_context, nullptr, last && lastWritesDone ? &slot.done : nullptr);
     }
+    if (lists)
+        listStats();
+    perf::frameMoment(frame.index, perf::MomentRecorded);
+    if (m_timeDraws)
+        m_drawTimes.recorded = perf::now();
+    if (m_shadowFast && ++m_fastFrames % 600 == 0)
+        logFastStats();
     // The present pass draws with the context's own state again.
     sceGxmSetPrecomputedVertexState(m_context, nullptr);
     sceGxmSetPrecomputedFragmentState(m_context, nullptr);
@@ -2297,7 +2317,7 @@ void FrameRenderer::initLists()
 {
     // The render thread records too and takes whatever the helpers have not claimed.
     std::vector<int> cores;
-    if (cores::core3For(cores::UseGxm))
+    if (cores::hasCore3())
         cores.push_back(3);
     cores.push_back(2);
     for (size_t i = 0; i <= cores.size(); ++i)
@@ -2315,6 +2335,7 @@ void FrameRenderer::initLists()
         logError("gxm: command lists off: no deferred context");
         return;
     }
+    m_jobDone.reset(new std::atomic<uint8_t>[SlotDraws / JobMinimumDraws + SlotScenes + 1]());
     m_jobsDone = new Semaphore("gxm_jobs_done", 0);
     m_wake = new Semaphore("gxm_wake", 0);
     // The core-2 helper hands off: it keeps its priority and claims ranges only while the display thread is off.
@@ -2392,53 +2413,60 @@ int FrameRenderer::workerEntry(void* worker)
 void FrameRenderer::runJobs(Worker& w)
 {
     w.active.store(true, std::memory_order_seq_cst);
-    while (true)
+    while (runJob(w))
     {
-        // A hand-off helper preempts a display call only for the rest of a range it began before the call ran.
-        if (w.handoff)
-            waitDisplayOff();
-        uint64_t claim = m_claim.load(std::memory_order_seq_cst);
-        uint32_t index, count;
-        do
-        {
-            index = uint32_t(claim >> 16) & 0xffff;
-            count = uint32_t(claim) & 0xffff;
-            if (index >= count || m_stop.load(std::memory_order_relaxed))
-            {
-                w.active.store(false, std::memory_order_seq_cst);
-                return;
-            }
-        }
-        while (!m_claim.compare_exchange_weak(claim, claim + 0x10000, std::memory_order_seq_cst));
-        // The render thread changes the frame and the jobs only once every claimed range is done.
-        const render::Frame* frame = m_jobFrame;
-        if (w.frame != frame->index)
-        {
-            w.frame = frame->index;
-            w.recorder.data.begin(frame->index, &finished, this);
-            w.vdm.begin(frame->index, &finished, this);
-            w.vertex.begin(frame->index, &finished, this);
-            w.fragment.begin(frame->index, &finished, this);
-            w.recorder.words.reset();
-            beginRecording(w.recorder);
-        }
-        m_jobs[index].ok = recordJob(w, *frame, m_jobs[index]);
-        w.ranges.fetch_add(1, std::memory_order_relaxed);
-        if (m_doneJobs.fetch_add(1, std::memory_order_seq_cst) + 1 == count
-            && m_waiting.exchange(0, std::memory_order_seq_cst) == 1)
-            m_jobsDone->post();
     }
+    w.active.store(false, std::memory_order_seq_cst);
 }
 
-// Render thread, after its own ranges: waits until the count ranges of the frame are done.
-perf::ListWait FrameRenderer::waitJobs(uint32_t count)
+bool FrameRenderer::runJob(Worker& w)
 {
-    if (m_doneJobs.load(std::memory_order_seq_cst) >= count)
-        return perf::ListNoWait;
-    while (m_doneJobs.load(std::memory_order_seq_cst) < count)
+    // A hand-off helper preempts a display call only for the rest of a range it began before the call ran.
+    if (w.handoff)
+        waitDisplayOff();
+    uint64_t claim = m_claim.load(std::memory_order_seq_cst);
+    uint32_t index;
+    do
+    {
+        index = uint32_t(claim >> 16) & 0xffff;
+        if (index >= (uint32_t(claim) & 0xffff) || m_stop.load(std::memory_order_relaxed))
+            return false;
+    }
+    while (!m_claim.compare_exchange_weak(claim, claim + 0x10000, std::memory_order_seq_cst));
+    // The render thread changes the frame and the jobs only once every claimed range is done.
+    const render::Frame* frame = m_jobFrame;
+    if (w.frame != frame->index)
+    {
+        w.frame = frame->index;
+        w.recorder.data.begin(frame->index, &finished, this);
+        w.vdm.begin(frame->index, &finished, this);
+        w.vertex.begin(frame->index, &finished, this);
+        w.fragment.begin(frame->index, &finished, this);
+        w.recorder.words.reset();
+        beginRecording(w.recorder);
+    }
+    m_jobs[index].ok = recordJob(w, *frame, m_jobs[index]);
+    w.ranges.fetch_add(1, std::memory_order_relaxed);
+    m_jobDone[index].store(1, std::memory_order_seq_cst);
+    if (m_waiting.exchange(0, std::memory_order_seq_cst) == 1)
+        m_jobsDone->post();
+    return true;
+}
+
+// Records ranges until this one is done, then waits for the helper that has it. A helper's post may be for another
+// range, or late from the last frame: the range is checked again after each.
+void FrameRenderer::finishJob(uint32_t index)
+{
+    while (!jobReady(index) && runJob(*m_workers[0]))
+    {
+    }
+    if (jobReady(index))
+        return;
+    const uint32_t start = perf::enabled() ? perf::now() : 0;
+    while (!jobReady(index))
     {
         m_waiting.store(1, std::memory_order_seq_cst);
-        if (m_doneJobs.load(std::memory_order_seq_cst) >= count)
+        if (jobReady(index))
         {
             // A worker that took the flag posts once; that post is taken here.
             if (m_waiting.exchange(0, std::memory_order_seq_cst) == 0)
@@ -2447,7 +2475,27 @@ perf::ListWait FrameRenderer::waitJobs(uint32_t count)
         }
         m_jobsDone->wait();
     }
-    return perf::ListWaited;
+    if (perf::enabled())
+        m_listWaitUs += std::max(perf::now() - start, 1u);
+}
+
+void FrameRenderer::beginDirect(const ScenePlan& p)
+{
+    sceGxmSetViewportEnable(m_context, SCE_GXM_VIEWPORT_ENABLED);
+    sceGxmSetRegionClip(m_context, SCE_GXM_REGION_CLIP_NONE, 0, 0, p.width - 1, p.height - 1);
+    sceGxmSetTwoSidedEnable(m_context, SCE_GXM_TWO_SIDED_DISABLED);
+    m_main.state.reset(p.scaleX, p.scaleY, p.depthUsed);
+}
+
+void FrameRenderer::listStats()
+{
+    if (!perf::enabled())
+        return;
+    uint32_t ranges[4] = {};
+    const int recorders = int(std::min<size_t>(m_workers.size(), 4));
+    for (int i = 0; i < recorders; ++i)
+        ranges[i] = m_workers[i]->ranges.load(std::memory_order_relaxed);
+    perf::commandLists(ranges, recorders, m_listWaitUs ? perf::ListWaited : perf::ListNoWait, m_listWaitUs);
 }
 
 void FrameRenderer::displayCall(bool running)
@@ -2514,7 +2562,7 @@ bool FrameRenderer::recordJob(Worker& w, const render::Frame& frame, const Job& 
     return true;
 }
 
-// Splits the frame's scenes into jobs and records them on the workers and this thread; false: draw immediately.
+// Splits the frame's scenes into jobs for the workers and this thread (finishJob); false: draw immediately.
 bool FrameRenderer::recordLists(const render::Frame& frame)
 {
     if (m_workers.empty() || m_order.size() < ListMinimumDraws)
@@ -2538,24 +2586,15 @@ bool FrameRenderer::recordLists(const render::Frame& frame)
     }
     const uint32_t count = uint32_t(m_jobs.size());
     m_jobFrame = &frame;
-    m_doneJobs.store(0, std::memory_order_seq_cst);
+    for (uint32_t i = 0; i < count; ++i)
+        m_jobDone[i].store(0, std::memory_order_relaxed);
+    m_listWaitUs = 0;
     for (Worker* w : m_workers)
         w->ranges.store(0, std::memory_order_relaxed);
     // Publishing the claim word makes the ranges claimable.
     m_claim.store(uint64_t(++m_generation) << 32 | count, std::memory_order_seq_cst);
     if (threads > 1)
         m_wake->post(int(threads - 1));
-    runJobs(*m_workers[0]);
-    const uint32_t start = perf::enabled() ? perf::now() : 0;
-    const perf::ListWait wait = waitJobs(count);
-    if (perf::enabled())
-    {
-        uint32_t ranges[4] = {};
-        const int recorders = int(std::min<size_t>(m_workers.size(), 4));
-        for (int i = 0; i < recorders; ++i)
-            ranges[i] = m_workers[i]->ranges.load(std::memory_order_relaxed);
-        perf::commandLists(ranges, recorders, wait, perf::now() - start);
-    }
     return true;
 }
 

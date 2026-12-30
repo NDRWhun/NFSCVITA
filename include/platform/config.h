@@ -24,11 +24,9 @@ public:
 #ifdef NFSC_PLAYTEST
     static constexpr bool devBool(const char*, bool defaultValue) { return defaultValue; }
     static constexpr int devInt(const char*, int defaultValue) { return defaultValue; }
-    static constexpr const char* devString(const char*, const char* defaultValue) { return defaultValue; }
 #else
     static bool devBool(const char* key, bool defaultValue) { return getBool(key, defaultValue); }
     static int devInt(const char* key, int defaultValue) { return getInt(key, defaultValue); }
-    static const char* devString(const char* key, const char* defaultValue) { return getString(key, defaultValue); }
 #endif
 };
 

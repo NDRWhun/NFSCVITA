@@ -1,7 +1,6 @@
 // Native replacements of guest functions (tools/recompiler/generate.py NATIVE_OVERRIDES). Each one does what the
 // guest function does, including its ret: on entry cpu.esp points at the return address slot.
 
-#include "audioupdate.h"
 #include "bench.h"
 #include "census.h"
 #include "display.h"
@@ -9,7 +8,7 @@
 #include "pools.h"
 
 #include <lib/winapp.h>
-#include <platform/config.h>
+#include <platform/gxm.h>
 #include <platform/log.h>
 #include <platform/perf.h>
 
@@ -132,6 +131,16 @@ void sub_6b5650(win32::WinApplication* app, x86::CPU& cpu)
     bench::seedRandom();
 }
 
+// Back buffer size of the game's resolution setting (0x712ac0, thiscall: width, height; ret 8): a size of the display's
+// shape for every setting (the game's are 4:3 and 5:4). The game's projection, render targets and world markers follow
+// it. The 3D scene is drawn at this size; the last pass, with the HUD, at the display's.
+void sub_712ac0(win32::WinApplication*, x86::CPU& cpu)
+{
+    rc::st32(rc::ld32(cpu.esp + 4), 848);
+    rc::st32(rc::ld32(cpu.esp + 8), 480);
+    cpu.esp += 12;
+}
+
 // AIVehicleHuman::Update (this in ecx): the roam benchmark's target and reset for the player car's AI, then the guest
 // function.
 void sub_43c670(win32::WinApplication* app, x86::CPU& cpu)
@@ -140,13 +149,12 @@ void sub_43c670(win32::WinApplication* app, x86::CPU& cpu)
     sub_43c670_guest(app, cpu);
 }
 
-// MainLoop: the census frame start, the end of an audio update running beside it (audio_parallel=1), the guest frame,
+// MainLoop: the census frame start, the guest frame,
 // the overlapped display call it took, then the benchmark's state check and the memory line of a game flow change.
 void sub_6b7930(win32::WinApplication* app, x86::CPU& cpu)
 {
     census::frameStart();
     const uint32_t start = pf::perf::now();
-    audioupdate::frameStart(app, cpu);
     sub_6b7930_guest(app, cpu);
     display::frameEnd(cpu);
     const uint32_t busy = pf::perf::now() - start - display::takeGameWaits();

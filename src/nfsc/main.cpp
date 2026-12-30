@@ -127,7 +127,6 @@ int main(int, char**)
     pf::logSetConsole(pf::Config::devBool("tty_log", false));
     pf::hostheap::configure();
     pf::cores::init();
-    pf::logSetAsync(pf::Config::devBool("log_async", false));
     pf::perf::init(pf::Config::devBool("perf_log", pf::Config::devBool("bench", false)));
     if (pf::perf::enabled())
         pf::logStartDeferWriter();
@@ -170,7 +169,6 @@ int main(int, char**)
         if (!win32::File::setCurrentDirectory(s_guestGameFolder))
             pf::fatal("%s (the game folder) is missing", s_guestGameFolder);
         app.execute();
-        nfsc::audioupdate::shutdown();
         nfsc::display::shutdown();
     }
     pf::logInfo("NFSCVITA exiting");

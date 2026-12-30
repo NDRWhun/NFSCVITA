@@ -44,10 +44,6 @@ bool onDisplayThread(const x86::CPU& cpu);
 // it; does nothing on the display thread or when no call runs. early: not the frame's own barrier (counted, by site:
 // the return address on the stack, or site when not 0).
 void barrier(win32::WinApplication* app, x86::CPU& cpu, bool early = true, x86::reg32 site = 0);
-// Game thread: the shim gate checks shim calls from the time a thread starts running guest code without the
-// execution lock beside it (the display call, the audio update) until it has ended; one close per open.
-void openShimGate(win32::WinApplication* app);
-void closeShimGate();
 
 }}
 

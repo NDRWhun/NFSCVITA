@@ -8,10 +8,8 @@
 // delete are defined here):
 // - a failed allocation is logged with its size, caller and the heap state; operator new then stops the process with
 //   a fatal line (it could not go on anyway); malloc returns null to its caller after the line;
-// - host_heap_reserve=<KB> keeps that much allocated from start-up and frees it at the first failure, so the process
-//   can still log and stop cleanly;
 // - heap_owners=1 counts the live bytes of every allocation site (caller address) and logs the largest in the perf
-//   lines (heap_owners_lines sites, by live bytes, with the change since the previous line).
+//   lines (by live bytes, with the change since the previous line).
 // abort, failed C library assertions and std::terminate also end with a fatal line naming their caller.
 namespace pf { namespace hostheap {
 

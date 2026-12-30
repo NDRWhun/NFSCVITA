@@ -11,6 +11,7 @@
 #include <psp2/gxm.h>
 #include <psp2/kernel/sysmem.h>
 #include <atomic>
+#include <memory>
 #include <cstdint>
 #include <initializer_list>
 #include <map>
@@ -414,7 +415,14 @@ private:
     static void* fragmentMemory(void* worker, SceSize requested, SceSize* size);
     bool recordLists(const render::Frame& frame);
     void runJobs(Worker& worker);
-    perf::ListWait waitJobs(uint32_t count);
+    // Claims and records one range; false when none is left.
+    bool runJob(Worker& worker);
+    bool jobReady(uint32_t index) const { return m_jobDone[index].load(std::memory_order_seq_cst) != 0; }
+    // Render thread: returns once the range is recorded, recording ranges itself until then.
+    void finishJob(uint32_t index);
+    // The state the immediate context draws a scene with.
+    void beginDirect(const ScenePlan& plan);
+    void listStats();
     // Hand-off: the display thread runs a call outside its GPU waits (true) or not; helpers waiting for it to stop
     // are woken when it does.
     void setDisplayRuns(bool runs);
@@ -462,13 +470,14 @@ private:
     // Command lists. m_workers[0] is the render thread's own deferred context.
     std::vector<Worker*>        m_workers;
     Semaphore*                  m_wake = nullptr;       // helpers: ranges to claim
-    Semaphore*                  m_jobsDone = nullptr;   // render thread: the frame's last range is done
+    Semaphore*                  m_jobsDone = nullptr;   // render thread: a range is done
     std::vector<Job>            m_jobs;                 // written by the render thread while no range can be claimed
     const render::Frame*        m_jobFrame = nullptr;
     uint32_t                    m_generation = 0;
     // Ranges are claimed by compare and swap: generation << 32 | next range << 16 | range count.
     std::atomic<uint64_t>       m_claim{0};
-    std::atomic<uint32_t>       m_doneJobs{0};
+    std::unique_ptr<std::atomic<uint8_t>[]> m_jobDone;  // per range: recorded; its recorder's last access to the frame
+    uint32_t                    m_listWaitUs = 0;       // the render thread's waits for ranges in the frame
     std::atomic<int>            m_waiting{0};           // 1: the render thread waits on m_jobsDone
     std::atomic<bool>           m_stop{false};
     // Hand-off (set once the helpers run): the core-2 helper keeps one priority above the display thread and claims

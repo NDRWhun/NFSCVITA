@@ -12,15 +12,11 @@ void logShutdown();
 
 // Console output on or off (off by default).
 void logSetConsole(bool enabled);
-// Setting log_async: lines are queued (128 KB) and written by a thread of its own (cores 0-2, whole lines, at most
-// 1 KB a write), which wakes for each line, so the logging thread never waits for the storage device or for another
-// thread's write. A full queue does not make the logger wait: the line is left out and counted, and the log gets a
-// note with the count. Text whose write failed stays queued and is tried again. Call once, at start-up. logShutdown
-// and fatal write what is queued first.
-void logSetAsync(bool enabled);
 // With perf_log: the lines a thread logs inside a LogDefer scope (the periodic perf_log lines of the render, game,
-// display and audio threads) are queued for the log_async writer thread, which writes them in order, one line a
-// write; every other line is written by its caller as before. Call once, at start-up, after logSetAsync.
+// display and audio threads) are queued (128 KB) for a writer thread on cores 0-2, which writes them in order, one line
+// a write; every other line is written by its caller. A full queue does not make the logger wait: the line is left out
+// and counted, and the log gets a note with the count. Text whose write failed stays queued and is tried again. Call
+// once, at start-up. logShutdown and fatal write what is queued first.
 void logStartDeferWriter();
 // The calling thread's lines go to the writer while the scope lives (once logStartDeferWriter has run).
 class LogDefer
@@ -35,7 +31,7 @@ private:
 };
 
 // Logging since the last take (any thread): lines logged, file writes with their time and the longest, waits for the
-// log mutex, and for log_async the lines a full queue left out, failed writes (and the last error code, kept), the
+// log mutex, the lines a full queue left out, failed writes (and the last error code, kept), the
 // most text queued, and now: the text queued and for how long none of it has been written.
 struct LogStats
 {

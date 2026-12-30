@@ -1,12 +1,13 @@
 #ifndef NFSC_GUESTLOCK_H_
 #define NFSC_GUESTLOCK_H_
 
-#include "audioupdate.h"
 #include "display.h"
 
+#include <lib/teb.h>
 #include <lib/winapp.h>
 #include <platform/perf.h>
 #include <platform/sync.h>
+#include <recomp.h>
 
 #include <atomic>
 
@@ -156,14 +157,44 @@ private:
     pf::LwMutex& m_mutex;
 };
 
-// Holds the lock only while a display call or an audio update (audio_parallel) runs beside the game thread; the flags
+// Holds the front end lock (win32::WinApplication::frontEndLock), nested holds counted; keep: also while the thread
+// gives the execution lock up.
+class FrontEndGuard
+{
+public:
+    FrontEndGuard(win32::WinApplication* app, const x86::CPU& cpu, bool keep = false)
+        :   m_app(app)
+        ,   m_holds(cpu.efs + win32::teb::HostFrontEnd)
+    {
+        const x86::reg32 holds = rc::ld32(m_holds);
+        if (!holds)
+            lockReleasingContext(app->frontEndLock(), app, cpu);
+        rc::st32(m_holds, holds ? holds + 1 : keep ? win32::WinApplication::FrontEndKept + 1 : 1);
+    }
+    ~FrontEndGuard()
+    {
+        const x86::reg32 holds = rc::ld32(m_holds) - 1;
+        const bool last = (holds & ~win32::WinApplication::FrontEndKept) == 0;
+        rc::st32(m_holds, last ? 0 : holds);
+        if (last)
+            m_app->frontEndLock().unlock();
+    }
+
+private:
+    FrontEndGuard(const FrontEndGuard&) = delete;
+    FrontEndGuard& operator=(const FrontEndGuard&) = delete;
+    win32::WinApplication* const m_app;
+    const x86::reg32 m_holds;
+};
+
+// Holds the lock only while a display call runs beside the game thread; the flags
 // change only on the game thread outside such guards.
 class ConcurrentLockGuard
 {
 public:
     ConcurrentLockGuard(SharedLock& lock, win32::WinApplication* app, const x86::CPU& cpu)
         :   m_lock(lock)
-        ,   m_locked(display::concurrent() || audioupdate::concurrent())
+        ,   m_locked(display::concurrent())
     {
         if (!m_locked)
             return;

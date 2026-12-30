@@ -109,6 +109,7 @@ set(NFSC_GAME_PORT_SOURCES
   src/nfsc/framephases.cpp
   src/nfsc/hot.cpp
   src/nfsc/hudports.cpp
+  src/nfsc/frontend.cpp
   src/nfsc/hudwalk.cpp
   src/nfsc/input.cpp
   src/nfsc/mixer.cpp

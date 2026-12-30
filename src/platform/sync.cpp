@@ -281,25 +281,12 @@ void Semaphore::post(int count)
         logError("sceKernelSignalSema failed: 0x%08x", result);
 }
 
-// core3_lower: priority steps added for threads on core 3 alone.
-static std::atomic<int> s_core3Lower{0};
-
-static int adjustedPriority(int cpuMask, int priority)
-{
-    const int lower = s_core3Lower.load(std::memory_order_relaxed);
-    if (lower == 0 || cpuMask != Thread::Cpu3)
-        return priority;
-    return priority + lower < Thread::PriorityLowest ? priority + lower : Thread::PriorityLowest;
-}
-
 Thread::Thread(const char* name, Entry entry, void* argument, int priority, uint32_t stackSize, int cpuMask)
-    :   m_id(sceKernelCreateThread(name, &trampoline, adjustedPriority(cpuMask, priority), stackSize, 0, cpuMask,
-                                   nullptr))
+    :   m_id(sceKernelCreateThread(name, &trampoline, priority, stackSize, 0, cpuMask, nullptr))
     ,   m_entry(entry)
     ,   m_argument(argument)
     ,   m_started(false)
     ,   m_stackSize(stackSize)
-    ,   m_cpuMask(cpuMask)
 {
     if (m_id < 0)
         fatal("sceKernelCreateThread(%s) failed: 0x%08x", name, m_id);
@@ -354,15 +341,12 @@ static bool changeCpuMask(SceUID id, int cpuMask)
 
 bool Thread::setPriority(int priority)
 {
-    return changePriority(m_id, adjustedPriority(m_cpuMask, priority));
+    return changePriority(m_id, priority);
 }
 
 bool Thread::setCpuMask(int cpuMask)
 {
-    if (!changeCpuMask(m_id, cpuMask))
-        return false;
-    m_cpuMask = cpuMask;
-    return true;
+    return changeCpuMask(m_id, cpuMask);
 }
 
 int Thread::currentId()
@@ -373,12 +357,7 @@ int Thread::currentId()
 bool Thread::setCurrentPriority(int priority)
 {
     const SceUID id = sceKernelGetThreadId();
-    return changePriority(id, adjustedPriority(sceKernelGetThreadCpuAffinityMask(id), priority));
-}
-
-void Thread::setCore3Lower(int steps)
-{
-    s_core3Lower.store(steps, std::memory_order_relaxed);
+    return changePriority(id, priority);
 }
 
 bool Thread::setCurrentCpuMask(int cpuMask)

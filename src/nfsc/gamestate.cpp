@@ -68,14 +68,14 @@ std::atomic<bool> s_displayWaiting{false};
 const x86::reg32 RandomSeed = 0x00a4d3d0;
 win32::MemMap* s_displaySeed = nullptr;
 
-// The game state lock while a display call or an audio update runs beside the game thread (as ConcurrentLockGuard),
+// The game state lock while a display call runs beside the game thread (as ConcurrentLockGuard),
 // for the override of the guest function at address. With perf_log the display thread's waits are reported with
 // their parts, the outermost holder is recorded, and the outermost holds that begin during such a wait are timed.
 class StateLockGuard
 {
 public:
     StateLockGuard(win32::WinApplication* app, const x86::CPU& cpu, x86::reg32 function)
-        :   m_locked(display::concurrent() || audioupdate::concurrent())
+        :   m_locked(display::concurrent())
         ,   m_outer(false)
         ,   m_watched(false)
     {

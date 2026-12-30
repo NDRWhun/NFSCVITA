@@ -40,9 +40,6 @@ inline void overlapStart() {}
 inline void overlapEnd() {}
 inline void frontEndUpdate(bool) {}
 inline void frontEndWaited() {}
-inline void audioThreadStarted() {}
-inline void audioStart() {}
-inline void audioEnd() {}
 #else
 extern bool g_tracking;
 
@@ -76,13 +73,6 @@ void overlapEnd();
 // call; display thread once its front end wait has seen the update end.
 void frontEndUpdate(bool start);
 void frontEndWaited();
-// display_census=5 in the census build, with audio_parallel: while an audio update runs on the audio thread, lines the
-// audio thread reads and the game thread writes are conflicts, and in every second update lines the game thread reads
-// and the audio thread writes; reported as with 4. Audio thread, once at its start; game thread as an update starts
-// beside it, and once it has ended.
-void audioThreadStarted();
-void audioStart();
-void audioEnd();
 #endif
 
 }}

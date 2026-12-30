@@ -28,7 +28,7 @@
 
 </div>
 
-> **Status: Playtest 0.9.** An early test build; expect bugs.
+> **Version 1.0.**
 
 ## Requirements
 
@@ -46,7 +46,7 @@
 
 ## Install
 
-1. Install `NFSCVITA-0.9.vpk` with VitaShell.
+1. Install `NFSCVITA-1.0.vpk` with VitaShell.
 2. Create the folder `ux0:data/NFSCVITA/` in VitaShell (or start the game once; it creates the folder and closes).
 3. On your PC, open the game folder (the one with `NFSC.exe`) and copy **everything inside it** to
    `ux0:data/NFSCVITA/` (VitaShell's FTP or USB mode works). `NFSC.exe` must end up at
@@ -111,8 +111,9 @@ Open an [issue](../../issues) and attach:
 
 ## Known issues
 
-- Not yet a steady 30 fps: races average about 29 fps with about a third of the frames late; free roam averages about
-  29 fps with about a quarter late. Short hitches remain while the world streams in.
+- Not a steady 30 fps: races and free roam average about 29.7 fps with about a quarter of the frames late. Short hitches
+  remain while the world streams in.
+- Large police pursuits can drop to 15-20 fps.
 - Some larger career cutscenes can hang while loading.
 
 ## Build

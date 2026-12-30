@@ -8,13 +8,13 @@
 #include <lib/winapp.h>
 #include <platform/config.h>
 #include <platform/log.h>
+#include <platform/sync.h>
 #include <recomp.h>
 #include <x86.h>
 
 #include <algorithm>
 #include <atomic>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -534,10 +534,33 @@ private:
 };
 
 // Decoded routines by start address, dropped when the game makes their bytes executable again or, past
-// MaxRoutines, when their bank is no longer loaded.
+// MaxRoutines, when their bank is no longer loaded. The library's reference counts are not atomic here (no pthread
+// library): references are taken and dropped with s_lock held.
 const size_t MaxRoutines = 128;
-std::mutex s_lock;
+pf::LwMutex s_lock("bank_code");
 std::unordered_map<x86::reg32, std::shared_ptr<Routine>> s_routines;
+
+// A reference to a routine that is dropped with s_lock held.
+class RoutineRef
+{
+public:
+    explicit RoutineRef(std::shared_ptr<Routine>&& routine) : m_routine(std::move(routine)) {}
+    ~RoutineRef()
+    {
+        if (!m_routine)
+            return;
+        pf::LwLockGuard lock(s_lock);
+        m_routine.reset();
+    }
+    explicit operator bool() const { return m_routine != nullptr; }
+    const Routine* operator->() const { return m_routine.get(); }
+    const Routine& operator*() const { return *m_routine; }
+
+private:
+    RoutineRef(const RoutineRef&) = delete;
+    RoutineRef& operator=(const RoutineRef&) = delete;
+    std::shared_ptr<Routine> m_routine;
+};
 
 // The methods resolve returned for routines in s_routines: the address in the low word, the method in the high
 // word. Read without s_lock; stored and cleared with it held, whenever s_routines drops or replaces a routine.
@@ -577,7 +600,7 @@ win32::MethodPtr nativeRoutine(uint64_t hash)
 std::shared_ptr<Routine> routineAt(x86::reg32 address)
 {
     {
-        std::lock_guard<std::mutex> lock(s_lock);
+        pf::LwLockGuard lock(s_lock);
         auto found = s_routines.find(address);
         if (found != s_routines.end())
             return found->second;
@@ -594,7 +617,7 @@ std::shared_ptr<Routine> routineAt(x86::reg32 address)
                 "%016llx %s", location.bank, bankName(location.bank).c_str(), location.index,
                 location.begin - location.bank, location.end - location.begin, unsigned(routine->code.size()), calls,
                 static_cast<unsigned long long>(routine->hash), routine->native ? "native" : "interpreted");
-    std::lock_guard<std::mutex> lock(s_lock);
+    pf::LwLockGuard lock(s_lock);
     if (s_routines.size() >= MaxRoutines)
     {
         clearResolved();
@@ -614,7 +637,7 @@ std::shared_ptr<Routine> routineAt(x86::reg32 address)
 // Entered like a translated function: cpu.ip is the routine, cpu.esp points at the return address slot.
 void runRoutine(win32::WinApplication* app, x86::CPU& cpu)
 {
-    const std::shared_ptr<Routine> routine = routineAt(cpu.ip);
+    const RoutineRef routine(routineAt(cpu.ip));
     if (!routine)
         unsupported(0, cpu.ip, "no loaded bank routine");
     Interpreter(app, cpu).run(*routine);
@@ -627,7 +650,7 @@ win32::MethodPtr resolve(x86::reg32 address)
     if (address && x86::reg32(entry) == address)
         return reinterpret_cast<win32::MethodPtr>(uintptr_t(entry >> 32));
     {
-        std::lock_guard<std::mutex> lock(s_lock);
+        pf::LwLockGuard lock(s_lock);
         auto found = s_routines.find(address);
         if (found != s_routines.end())
         {
@@ -638,7 +661,7 @@ win32::MethodPtr resolve(x86::reg32 address)
             return method;
         }
     }
-    const std::shared_ptr<Routine> routine = routineAt(address);
+    const RoutineRef routine(routineAt(address));
     if (!routine)
         return nullptr;
     return routine->native ? routine->native : &runRoutine;
@@ -646,7 +669,7 @@ win32::MethodPtr resolve(x86::reg32 address)
 
 void changed(x86::reg32 address, x86::reg32 size)
 {
-    std::lock_guard<std::mutex> lock(s_lock);
+    pf::LwLockGuard lock(s_lock);
     clearResolved();
     for (auto it = s_routines.begin(); it != s_routines.end();)
     {

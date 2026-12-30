@@ -231,13 +231,11 @@ bool detailTiming()
 namespace native
 {
 
-// EventSys flush: runs the queued events, then the updates deferred during it; MainLoop's first flush starts after an
-// audio update running beside it (audio_parallel=2), and after it waits for a display call running beside it first.
+// EventSys flush: runs the queued events, then the updates deferred during it; after MainLoop's first flush it waits
+// for a display call running beside it first.
 void sub_5612c0(win32::WinApplication* app, x86::CPU& cpu)
 {
     const bool first = rc::ld32(cpu.esp) == defer::MainLoopFirstFlush;
-    if (first)
-        audioupdate::firstFlush(app, cpu);
     const uint32_t start = pf::perf::now();
     if (first)
     {

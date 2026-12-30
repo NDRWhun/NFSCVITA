@@ -1,7 +1,7 @@
 # Writes nfsc_build.h (cmake -P, at every build): the version and the build id, the commit's short hash with -dirty
 # when tracked files differ from it ("unknown" without git). The file is only rewritten when its text changes, so the
 # few sources that include it are rebuilt only then.
-# Arguments: -DREPO=<repository> -DOUT=<header> -DVERSION=<00.90> -DVERSION_TEXT=<Playtest 0.9>
+# Arguments: -DREPO=<repository> -DOUT=<header> -DVERSION=<01.00> -DVERSION_TEXT=<1.0>
 find_package(Git QUIET)
 set(id "unknown")
 if(GIT_FOUND)

@@ -14,6 +14,8 @@
 #include    <unordered_map>
 #include    <vector>
 
+namespace pf { class LwMutex; }
+
 namespace win32
 {
 
@@ -188,6 +190,13 @@ public:
     // nothing, on a thread that runs under the lock.
     bool holdContext(const x86::CPU& cpu);
     void releaseHeldContext(const x86::CPU& cpu);
+    // The front end lock. Guest code that changes front end data takes it on top of the execution lock and is without
+    // it whenever it is without the execution lock (waits, preemption points): the holds are counted in the thread
+    // block (teb::HostFrontEnd), with FrontEndKept for a thread that keeps it (the display thread while it draws the
+    // front end) and FrontEndDropped while it is given up. Order: front end lock, then execution lock.
+    static const x86::reg32 FrontEndKept = 0x40000000;
+    static const x86::reg32 FrontEndDropped = 0x80000000;
+    pf::LwMutex& frontEndLock() { return *m_frontEndLock; }
     // Times the holder of the execution lock has taken it; read only by that holder.
     int contextDepth() const { return m_contextDepth; }
 
@@ -269,6 +278,7 @@ private:
     Mutex*                                  m_executionContext;
     std::atomic<int>                        m_preemptWaiters;   // preempting threads waiting for the lock
     int                                     m_contextDepth;     // lock count of the execution context owner
+    pf::LwMutex*                            m_frontEndLock;
     Mutex*                                  m_resourceContext;
     // Open addressing with linear probing; power-of-two size, at most half full, and one more empty slot.
     std::vector<MethodSlot>                 m_methodSlots;

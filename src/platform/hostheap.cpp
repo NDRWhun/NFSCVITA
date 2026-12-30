@@ -54,16 +54,15 @@ struct Site
 Site s_sites[SiteCount];
 
 bool s_owners = false;
-int s_ownerLines = 10;
-// heap_owners_min: smaller blocks get no header and are not counted (the line gives the rest as uncounted).
-size_t s_ownerMinBytes = 256;
+// Sites listed in the heap_owners line.
+const uint32_t OwnerLines = 10;
+// Smaller blocks get no header and are not counted (the line gives the rest as uncounted).
+const size_t OwnerMinBytes = 256;
 alignas(LwMutex) unsigned char s_lockStorage[sizeof(LwMutex)];
 LwMutex* s_lock = nullptr;
 // Runtime address minus ELF address of the code (the text memblock's base minus the ELF's 0x81000000).
 uint32_t s_elfOffset = 0;
 
-std::atomic<void*> s_reserve{nullptr};
-uint32_t s_reserveKb = 0;
 std::atomic<uint32_t> s_failures{0};
 
 inline uint32_t caller(void* address)
@@ -162,19 +161,9 @@ size_t usable(void* block)
 
 void* raw(size_t size, size_t alignment, uint32_t pc)
 {
-    if (s_owners && size >= s_ownerMinBytes)
+    if (s_owners && size >= OwnerMinBytes)
         return counted(size, alignment, pc);
     return alignment > 8 ? __real_memalign(alignment, size) : __real_malloc(size);
-}
-
-// After a failed allocation: frees the reserve the first time (true when it did).
-bool releaseReserve()
-{
-    void* reserve = s_reserve.exchange(nullptr);
-    if (!reserve)
-        return false;
-    __real_free(reserve);
-    return true;
 }
 
 void logFailure(const char* what, size_t size, size_t alignment, uint32_t pc, uint32_t failures)
@@ -189,15 +178,10 @@ void logFailure(const char* what, size_t size, size_t alignment, uint32_t pc, ui
              unsigned(s.capKb), unsigned(s.roomKb));
 }
 
-// A failed allocation is logged; true when the reserve was freed for it (the caller then tries once more).
-bool noteFailure(const char* what, size_t size, size_t alignment, uint32_t pc)
+void noteFailure(const char* what, size_t size, size_t alignment, uint32_t pc)
 {
     const uint32_t failures = s_failures.fetch_add(1, std::memory_order_relaxed) + 1;
     logFailure(what, size, alignment, pc, failures);
-    if (!releaseReserve())
-        return false;
-    logError("host heap: the %u KB reserve is freed (host_heap_reserve)", unsigned(s_reserveKb));
-    return true;
 }
 
 // Null after a logged failure, or a fatal line when the allocation must succeed.
@@ -205,11 +189,7 @@ void* allocate(const char* what, size_t size, size_t alignment, uint32_t pc, boo
 {
     if (void* block = raw(size, alignment, pc))
         return block;
-    if (noteFailure(what, size, alignment, pc))
-    {
-        if (void* block = raw(size, alignment, pc))
-            return block;
-    }
+    noteFailure(what, size, alignment, pc);
     if (!mustSucceed)
         return nullptr;
     logOwners();
@@ -228,9 +208,9 @@ void* reallocate(void* block, size_t size, uint32_t pc)
         if (void* grown = __real_realloc(block, size))
             return grown;
         // Size 0 frees the block and gives null.
-        if (!size || !noteFailure("realloc", size, 0, pc))
-            return nullptr;
-        return __real_realloc(block, size);
+        if (size)
+            noteFailure("realloc", size, 0, pc);
+        return nullptr;
     }
     // While counting: a new counted block, the old one (with or without a header) freed.
     if (!size)
@@ -262,20 +242,15 @@ void configure()
     info.size = sizeof(info);
     if (sceKernelGetMemBlockInfoByAddr(reinterpret_cast<void*>(&configure), &info) >= 0)
         s_elfOffset = caller(info.mappedBase) - 0x81000000u;
-    s_reserveKb = uint32_t(std::min(std::max(Config::devInt("host_heap_reserve", 0), 0), 4096));
-    if (s_reserveKb)
-        s_reserve.store(__real_malloc(s_reserveKb * 1024));
-    s_ownerLines = std::min(std::max(Config::devInt("heap_owners_lines", 10), 1), 24);
-    s_ownerMinBytes = size_t(std::min(std::max(Config::devInt("heap_owners_min", 256), 0), 1 << 20));
     if (Config::devBool("heap_owners", false))
     {
         s_lock = new (s_lockStorage) LwMutex("hostheap");
         s_owners = true;
     }
     const Stats s = stats();
-    logInfo("host heap: %u KB cap, %u KB used; reserve %u KB%s; heap_owners %s; ELF address = address - 0x%08x "
-            "(pf::hostheap::configure at 0x%08x)", unsigned(s.capKb), unsigned(s.usedKb), unsigned(s_reserveKb),
-            s_reserveKb && !s_reserve.load() ? " (not allocated)" : "", s_owners ? "on" : "off",
+    logInfo("host heap: %u KB cap, %u KB used; heap_owners %s; ELF address = address - 0x%08x "
+            "(pf::hostheap::configure at 0x%08x)", unsigned(s.capKb), unsigned(s.usedKb),
+            s_owners ? "on" : "off",
             unsigned(s_elfOffset), unsigned(caller(reinterpret_cast<void*>(&configure))));
 }
 
@@ -333,7 +308,7 @@ void logOwners()
     int length = snprintf(line, sizeof(line), "host heap owners: %u KB in %u blocks counted (%+d KB since the last line),"
                           " %d KB in blocks under %u bytes not counted; by live KB (ELF caller KB/blocks change):",
                           unsigned(live / 1024), unsigned(blocks), int(change / 1024),
-                          int(usedKb) - int(live / 1024), unsigned(s_ownerMinBytes));
+                          int(usedKb) - int(live / 1024), unsigned(OwnerMinBytes));
     const auto put = [&](const Row& row) {
         if (length >= int(sizeof(line)))
             return;
@@ -342,7 +317,7 @@ void logOwners()
                            int(row.change / 1024));
     };
     // The largest owners by live bytes, then the ones that grew most among the rest.
-    const uint32_t top = std::min(rows, uint32_t(s_ownerLines));
+    const uint32_t top = std::min(rows, OwnerLines);
     std::partial_sort(s_rows, s_rows + top, s_rows + rows,
                       [](const Row& a, const Row& b) { return a.live > b.live; });
     for (uint32_t i = 0; i < top; ++i)

@@ -36,7 +36,7 @@ static std::atomic<uint32_t> s_statLockWaits{0}, s_statLockWaitUs{0}, s_statLock
 static std::atomic<uint32_t> s_statDropped{0}, s_statErrors{0}, s_statQueuedMax{0};
 static std::atomic<int>      s_statLastError{0};
 
-// log_async: a ring of line text (under s_queueLock). One drainer at a time (it holds s_logMutex) copies the oldest
+// The queue: a ring of line text (under s_queueLock). One drainer at a time (it holds s_logMutex) copies the oldest
 // text out, writes it and only then removes it, so text whose write failed stays queued for the next try.
 static const uint32_t QueueBytes = 128 * 1024;
 static const uint32_t WriteChunk = 1024;         // longest write: a few whole lines (a line is at most 1023 bytes)
@@ -48,10 +48,8 @@ static uint32_t    s_dropLines = 0, s_dropBytes = 0;    // lines a full queue re
 static LwMutex*    s_queueLock = nullptr;
 static Semaphore*  s_queueReady = nullptr;
 static Thread*     s_writer = nullptr;
-static bool        s_async = false;              // under s_queueLock
-// logStartDeferWriter: the queue and writer exist, but only the lines of threads inside a LogDefer scope are queued,
-// and the writer writes them one line a write, as the synchronous mode does. Host thread ids of the open scopes.
-static std::atomic<bool> s_lineWrites{false};
+// Host thread ids of the open LogDefer scopes: only those threads' lines are queued, and the writer writes them one line
+// a write.
 static const int   DeferSlots = 8;
 static std::atomic<int> s_deferIds[DeferSlots];
 static std::atomic<int> s_deferOpen{0};
@@ -194,28 +192,14 @@ static bool drainQueue(char* batch, uint32_t size, uint32_t maxBatches)
                 s_dropLines = s_dropBytes = 0;
             }
         }
-        // Whole lines, at most WriteChunk bytes per write; the deferred lines' writer alone: one line per write.
-        if (s_lineWrites)
+        // One line per write.
+        for (uint32_t i = 0; i < n; ++i)
         {
-            for (uint32_t i = 0; i < n; ++i)
+            if (batch[i] == '\n')
             {
-                if (batch[i] == '\n')
-                {
-                    n = i + 1;
-                    break;
-                }
+                n = i + 1;
+                break;
             }
-        }
-        else if (n == WriteChunk)
-        {
-            uint32_t cut = 0;
-            for (uint32_t i = 0; i < WriteChunk; ++i)
-            {
-                if (batch[i] == '\n')
-                    cut = i + 1;
-            }
-            if (cut)
-                n = cut;
         }
         if (!n)
         {
@@ -269,17 +253,30 @@ static int writerEntry(void*)
     return 0;
 }
 
-// log_async: queues the line and wakes the writer; false when the queue is off (the caller writes the line). A full
+// Whether the calling thread is inside a LogDefer scope (once logStartDeferWriter has run).
+static std::atomic<bool> s_deferOn{false};
+static bool deferredHere()
+{
+    if (!s_deferOpen.load(std::memory_order_acquire) || !s_deferOn.load(std::memory_order_acquire))
+        return false;
+    const int self = sceKernelGetThreadId();
+    for (int i = 0; i < DeferSlots; ++i)
+    {
+        if (s_deferIds[i].load(std::memory_order_relaxed) == self)
+            return true;
+    }
+    return false;
+}
+
+// Queues the line and wakes the writer; false outside a LogDefer scope (the caller writes the line). A full
 // queue never makes the caller wait: the line is counted and the writer notes the count in the log. The caller never
 // writes to the file itself.
-static bool enqueue(const char* text, int length, bool deferred)
+static bool enqueue(const char* text, int length)
 {
-    if (!s_queueLock)
+    if (!s_queueLock || !deferredHere())
         return false;
     {
         LwLockGuard guard(*s_queueLock);
-        if (!s_async && !deferred)
-            return false;
         if (s_queueUsed + uint32_t(length) <= QueueBytes)
         {
             if (!s_queueUsed)
@@ -300,21 +297,6 @@ static bool enqueue(const char* text, int length, bool deferred)
     }
     s_queueReady->post();
     return true;
-}
-
-// Whether the calling thread is inside a LogDefer scope (once logStartDeferWriter has run).
-static std::atomic<bool> s_deferOn{false};
-static bool deferredHere()
-{
-    if (!s_deferOpen.load(std::memory_order_acquire) || !s_deferOn.load(std::memory_order_acquire))
-        return false;
-    const int self = sceKernelGetThreadId();
-    for (int i = 0; i < DeferSlots; ++i)
-    {
-        if (s_deferIds[i].load(std::memory_order_relaxed) == self)
-            return true;
-    }
-    return false;
 }
 
 LogDefer::LogDefer()
@@ -356,7 +338,7 @@ static void writeLine(const char* level, const char* fmt, va_list args)
     buffer[len] = 0;
     s_statLines.fetch_add(1, std::memory_order_relaxed);
 
-    if (enqueue(buffer, len, deferredHere()))
+    if (enqueue(buffer, len))
         return;
     // A writer stuck with the lock does not stop the others: after the timeout the line is written without it.
     const bool locked = lockLog();
@@ -405,27 +387,10 @@ static void startWriter()
 
 void logStartDeferWriter()
 {
-    // With log_async every line is queued already.
     if (s_queueLock)
         return;
-    s_lineWrites = true;
     startWriter();
     s_deferOn.store(true, std::memory_order_release);
-}
-
-void logSetAsync(bool enabled)
-{
-    if (!enabled || s_async)
-        return;
-    if (!s_queueLock)
-        startWriter();
-    {
-        LwLockGuard guard(*s_queueLock);
-        s_async = true;
-        s_lineWrites = false;
-    }
-    logInfo("log: lines written by a thread of their own on cores 0-2, at most %u bytes a write (log_async=1)",
-            WriteChunk);
 }
 
 void logTakeStats(LogStats* stats)
@@ -465,11 +430,6 @@ void logShutdown()
 {
     // Lines queued from now on are written by their callers; those queued before go first.
     s_deferOn.store(false, std::memory_order_release);
-    if (s_queueLock)
-    {
-        LwLockGuard guard(*s_queueLock);
-        s_async = false;
-    }
     bool locked = false;
     if (s_logMutex >= 0)
     {

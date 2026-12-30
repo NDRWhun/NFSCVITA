@@ -39,7 +39,7 @@ const char* const s_countNames[CountCount] = {
     "fx commits", "fx scans", "fx ops", "fx uploads", "fx begins", "fx saved", "fx sets", "fx sets same",
     "fx sets skipped", "constants", "constant registers", "shims", "d3dx direct" };
 
-uint32_t s_periodUs = 250;
+const uint32_t PeriodUs = 250;
 // Set from a display call's start to its end; the display thread's id.
 std::atomic<bool> s_inCall{false};
 std::atomic<int> s_displayThread{0};
@@ -172,7 +172,7 @@ int sampler(void*)
     uint32_t lineStart = pf::perf::now();
     for (;;)
     {
-        sceKernelDelayThread(s_periodUs);
+        sceKernelDelayThread(PeriodUs);
         if (s_shimSamples.size() != s_shimCount + 1)
             s_shimSamples.assign(s_shimCount + 1, 0u);
         const int thread = s_displayThread.load(std::memory_order_relaxed);
@@ -215,16 +215,13 @@ void configure()
 #endif
     if (!g_on)
         return;
-    s_periodUs = uint32_t(std::max(50, std::min(5000, pf::Config::devInt("fx_profile_us", 250))));
-    int core = pf::Config::devInt("fx_profile_core", pf::cores::hasCore3() ? 3 : 1);
-    if (core < 0 || core > 3 || (core == 3 && !pf::cores::hasCore3()))
-        core = 1;
+    const int core = pf::cores::hasCore3() ? 3 : 1;
     for (std::atomic<uint32_t>& c : g_counts)
         c.store(0, std::memory_order_relaxed);
     pf::Thread* thread = new pf::Thread("fx_profile", &sampler, nullptr, pf::Thread::PriorityHigh, 64 * 1024,
                                         pf::Thread::Cpu0 << core);
     thread->start();
-    pf::logInfo("perf: fx_profile samples the display thread's layers every %u us on core %d", unsigned(s_periodUs),
+    pf::logInfo("perf: fx_profile samples the display thread's layers every %u us on core %d", unsigned(PeriodUs),
                 core);
 }
 

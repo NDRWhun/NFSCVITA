@@ -14,7 +14,7 @@ body:
     attributes:
       label: Port version
       description: Shown on the LiveArea screen and in the first line of nfscvita.log.
-      placeholder: "Playtest 0.9"
+      placeholder: "1.0"
     validations:
       required: true
 

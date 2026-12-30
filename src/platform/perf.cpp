@@ -361,9 +361,8 @@ void logBlocking(uint32_t elapsed, uint32_t frames)
     logInfo("%s", line.text);
 }
 
-// Last log line, per frame, when the audio update ran or the game thread took the audio System lock: the update's
-// thread and the game thread's waits for it, then the lock's takes and waits by part and the game code that waited
-// most.
+// Last log line, per frame, when the audio update ran or the game thread took the audio System lock: the update's hold
+// of the lock, then the lock's takes and waits by part and the game code that waited most.
 void logAudio(uint32_t frames)
 {
     uint32_t audio[AudioCount];
@@ -390,20 +389,15 @@ void logAudio(uint32_t frames)
         callerUs[i] = s_audioLockCallers[i].us.exchange(0, std::memory_order_relaxed);
         callerCount[i] = s_audioLockCallers[i].count.exchange(0, std::memory_order_relaxed);
     }
-    if (!audio[AudioAsync] && !audio[AudioSync] && !totalCount && !totalTakes)
+    if (!audio[AudioUpdates] && !totalCount && !totalTakes)
         return;
     const double perFrame = 1.0 / double(frames);
     Line line;
-    line.append("perf: audio update async %.2f/frame sync %.2f/frame: thread %.1f ms (cpu %.1f), hand-over %.2f ms "
-                "(%.2f calls/frame run for it), barrier %.2f ms, early barriers %u, lock batch wait %.2f held %.2f ms "
-                "released %.1f/frame | game audio lock takes %.1f/frame (%u beside the audio thread), waits %.1f/frame %.2f ms:",
-                audio[AudioAsync] * perFrame, audio[AudioSync] * perFrame, msPerFrame(audio[AudioThreadUs], frames),
-                msPerFrame(audio[AudioThreadCpuUs], frames), msPerFrame(audio[AudioHandoffUs], frames),
-                audio[AudioServed] * perFrame, msPerFrame(audio[AudioBarrierUs], frames),
-                unsigned(audio[AudioEarlyBarriers]), msPerFrame(audio[AudioBatchWaitUs], frames),
-                msPerFrame(audio[AudioBatchHeldUs], frames), audio[AudioBatchReleases] * perFrame,
-                totalTakes * perFrame, unsigned(audio[AudioInterleaved]),
-                totalCount * perFrame, msPerFrame(totalUs, frames));
+    line.append("perf: audio update %.2f/frame: lock batch wait %.2f held %.2f ms released %.1f/frame | game audio lock "
+                "takes %.1f/frame, waits %.1f/frame %.2f ms:", audio[AudioUpdates] * perFrame,
+                msPerFrame(audio[AudioBatchWaitUs], frames), msPerFrame(audio[AudioBatchHeldUs], frames),
+                audio[AudioBatchReleases] * perFrame, totalTakes * perFrame, totalCount * perFrame,
+                msPerFrame(totalUs, frames));
     for (int i = 0; i < AudioLockPartCount; ++i)
         line.append(" %s %.1f/frame %.2f ms (takes %.1f)", s_audioLockPartNames[i], count[i] * perFrame,
                     msPerFrame(us[i], frames), takes[i] * perFrame);

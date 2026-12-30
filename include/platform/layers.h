@@ -3,7 +3,7 @@
 
 // fx_profile (with perf_log): where the display call's CPU time goes, by layer. The display thread keeps a tag of the
 // layer it is in (a store at each entry and exit of a tagged layer), the display pass and the Direct3D or D3DX shim it
-// is in; a sampler thread reads them every fx_profile_us microseconds while a display call runs and counts the samples
+// is in; a sampler thread reads them every 250 microseconds while a display call runs and counts the samples
 // in which the display thread runs. Every 5 s it logs the layers in ms per display call (the call's wall time split by
 // the samples), the passes with their largest layers, the shims with the most samples, and per-call counts of the
 // effect and device work. With fx_profile=0 (default) nothing is tagged or counted.
@@ -84,7 +84,7 @@ extern std::atomic<uint32_t> g_counts[CountCount];
 
 inline bool on() { return g_on; }
 
-// Reads fx_profile and fx_profile_us; starts the sampler on the core of fx_profile_core when on (with perf_log).
+// Reads fx_profile; starts the sampler on core 3 (core 1 without it) when on (with perf_log).
 void configure();
 // The shim names (registered methods), indexed by shim id - 1; kept by the caller for the run.
 void setShims(const char* const* names, uint32_t count);

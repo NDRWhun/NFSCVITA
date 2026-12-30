@@ -16,6 +16,7 @@
 #include <platform/config.h>
 #include <platform/layers.h>
 #include <platform/log.h>
+#include <platform/sync.h>
 #include <recomp.h>
 #include <algorithm>
 #include <atomic>
@@ -23,7 +24,6 @@
 #include <map>
 #include <strings.h>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -426,7 +426,7 @@ class VersionWords
 public:
     uint32_t* take()
     {
-        std::lock_guard<std::mutex> hold(m_mutex);
+        pf::LwLockGuard hold(m_mutex);
         uint32_t* word;
         if (!m_free.empty())
         {
@@ -447,13 +447,13 @@ public:
     }
     void give(uint32_t* word)
     {
-        std::lock_guard<std::mutex> hold(m_mutex);
+        pf::LwLockGuard hold(m_mutex);
         m_free.push_back(word);
     }
 
 private:
     enum { ChunkWords = 4096 };
-    std::mutex                                  m_mutex;
+    pf::LwMutex                                 m_mutex{"effect_versions"};
     std::vector<std::unique_ptr<uint32_t[]>>    m_chunks;
     uint32_t                                    m_used = 0;
     std::vector<uint32_t*>                      m_free;

@@ -247,11 +247,11 @@ private:
 // DAC thread state, written on that thread only.
 bool s_enabled = false;
 x86::reg32 s_dacBlock = 0;
+// Its guest thread id, the worker's too; read by other threads.
+std::atomic<x86::reg32> s_dacId{0};
 // The System whose update runs on the DAC thread now.
 x86::reg32 s_system = 0;
 Worker* s_worker = nullptr;
-// Read by other threads (audio_parallel).
-std::atomic<int> s_workerPriority{0};
 
 bool onDac(const x86::CPU& cpu)
 {
@@ -268,10 +268,9 @@ void join(win32::WinApplication* app, x86::CPU& cpu)
 // game and display threads: it takes the idle time of cores 0 and 2, and core 1 while the DAC thread waits for it.
 Worker* createWorker(win32::WinApplication* app, const x86::CPU& cpu)
 {
-    const bool core3 = pf::cores::core3For(pf::cores::UseMixwork);
+    const bool core3 = pf::cores::hasCore3();
     const int mask = core3 ? pf::Thread::Cpu3 : pf::Thread::CpuAll;
     const int priority = core3 ? sceKernelGetThreadCurrentPriority() : win32::scheduler::hostPriorityOf(0) + 1;
-    s_workerPriority.store(priority, std::memory_order_relaxed);
     if (pf::perf::enabled())
         pf::logInfo("mixsplit: the SND11 block service runs on a worker thread on core%s, priority %d",
                     core3 ? " 3" : "s 0-2", priority);
@@ -280,9 +279,10 @@ Worker* createWorker(win32::WinApplication* app, const x86::CPU& cpu)
 
 }
 
-int workerPriority()
+bool mixes(const x86::CPU& cpu)
 {
-    return s_workerPriority.load(std::memory_order_relaxed);
+    const x86::reg32 id = s_dacId.load(std::memory_order_relaxed);
+    return id && rc::ld32(cpu.efs + win32::teb::ThreadId) == id;
 }
 
 }
@@ -298,6 +298,7 @@ void sub_8a7de6(win32::WinApplication* app, x86::CPU& cpu)
     const win32::Mutex* const executionLock = app->getMemory<win32::Mutex*>(cpu.efs + win32::teb::HostLock);
     s_enabled = !executionLock;
     s_dacBlock = cpu.efs;
+    s_dacId.store(rc::ld32(cpu.efs + win32::teb::ThreadId), std::memory_order_relaxed);
     sub_8a7de6_guest(app, cpu);
     join(app, cpu);
     delete s_worker;

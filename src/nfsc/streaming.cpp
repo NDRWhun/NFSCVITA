@@ -16,7 +16,6 @@
 
 #include "streaming.h"
 
-#include "audioupdate.h"
 #include "display.h"
 #include "framephases.h"
 #include "guestcall.h"
@@ -606,9 +605,6 @@ void sub_7a81b0(win32::WinApplication* app, x86::CPU& cpu)
 // during the call (seen in TSMemoryPool::Malloc, which turns this off).
 void sub_7a7060(win32::WinApplication* app, x86::CPU& cpu)
 {
-    if (audioupdate::handOver(app, cpu, &sub_7a7060))
-        return;
-    audioupdate::barrier(app, cpu);
     streaming::finishSteps(app, cpu);
     if (display::concurrent() && !display::onDisplayThread(cpu) &&
         !streaming::s_displayTrackPool.load(std::memory_order_relaxed) &&

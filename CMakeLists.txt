@@ -42,13 +42,12 @@ set(VITA_TITLEID  "NFSCVITA0")
 # Playtest build: no benchmarks, timing log, census, comparisons or start-up self-tests; nfscvita.cfg only takes the
 # keys players may set. Runtime code only: the generated game code and its PGO profile stay the same.
 option(NFSC_PLAYTEST "Playtest build" OFF)
+set(VITA_VERSION "01.00")
 if(NFSC_PLAYTEST)
-  set(VITA_VERSION      "00.90")
-  set(NFSC_VERSION_TEXT "Playtest 0.9")
-  set(NFSC_VPK_NAME     "NFSCVITA-0.9.vpk")
+  set(NFSC_VERSION_TEXT "1.0")
+  set(NFSC_VPK_NAME     "NFSCVITA-1.0.vpk")
 else()
-  set(VITA_VERSION      "00.01")
-  set(NFSC_VERSION_TEXT "v${VITA_VERSION}")
+  set(NFSC_VERSION_TEXT "1.0 dev")
   set(NFSC_VPK_NAME     "NFSCVITA.vpk")
 endif()
 
@@ -186,6 +185,9 @@ target_include_directories(NFSCVITA.elf PRIVATE ${NFSC_INCLUDES} ${NFSC_BUILD_ID
 add_dependencies(NFSCVITA.elf nfsc_build_id)
 # Nothing references the main thread's stack size; keep it from being collected so the loader sees it.
 target_link_options(NFSCVITA.elf PRIVATE -Wl,--gc-sections -Wl,--undefined=sceUserMainThreadStackSize)
+# vita-elf-create appends the module info and import tables to the code segment: the VitaSDK script's headroom keeps
+# room for them before the data segment (with under ~2 KiB left it crashes with heap corruption).
+target_link_options(NFSCVITA.elf PRIVATE -Wl,--defsym=__sce_headroom=0x4000)
 # Host heap allocations go through src/platform/hostheap.cpp (failure lines, the reserve, heap_owners).
 target_link_options(NFSCVITA.elf PRIVATE -Wl,--wrap=malloc -Wl,--wrap=free -Wl,--wrap=calloc -Wl,--wrap=realloc
                     -Wl,--wrap=memalign)

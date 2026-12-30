@@ -1063,6 +1063,8 @@ void Device::SetDialogBoxMode(WinApplication* app, x86::CPU& cpu, BOOL enable)
 }
 
 // The ramp (red, green, blue: 256 words each) applies to the frames presented from now on (D3DSGR_NO_CALIBRATION).
+// A ramp within 2 of 255 steps of the identity counts as it (the game's brightness 48 to 52): the back buffer then needs
+// no full-screen pass to be shown.
 void Device::SetGammaRamp(WinApplication* app, x86::CPU& cpu, UINT swapChain, DWORD flags, const WORD* ramp)
 {
     RC_USE(app);
@@ -1074,7 +1076,7 @@ void Device::SetGammaRamp(WinApplication* app, x86::CPU& cpu, UINT swapChain, DW
     m_gammaIdentity = true;
     for (int c = 0; c < 3 && m_gammaIdentity; ++c)
         for (int i = 0; i < 256 && m_gammaIdentity; ++i)
-            m_gammaIdentity = (m_gammaRamp[c][i] >> 8) == i;
+            m_gammaIdentity = abs((m_gammaRamp[c][i] >> 8) - i) <= 2;
     m_gammaExponent = rampExponent(m_gammaRamp);
 }
 
@@ -1591,6 +1593,9 @@ HRESULT Device::quad(render::Frame& f, render::Scene& s, const RECT& rect, DWORD
 // over it, and the global that points to the number of drops.
 const x86::reg32 RainCopyReturn = 0x00729852, RainDropCount = 0x00B4AFFC;
 
+// Return address of the final pass's first scene copy; the game state (6 while driving) and the motion blur setting.
+const x86::reg32 SceneCopyReturn = 0x00729827, GameState = 0x00A99BBC, MotionBlur = 0x00A65354;
+
 // A GPU copy: a quad over the destination rectangle sampling the source rectangle (point sampled unless the filter
 // is LINEAR and the sizes differ). Sources are render target or texture levels (not cube faces) and the back buffer;
 // destinations are render target levels and the back buffer. Depth surfaces are not copied.
@@ -1604,6 +1609,14 @@ HRESULT Device::StretchRect(WinApplication* app, x86::CPU& cpu, Surface* source,
         if (drops && app->getMemory<x86::reg32>(drops) == 0)
             return D3D_OK;
     }
+    // While driving, the finished scene and its copy trade images instead: the final pass reads only the copy, each
+    // reader makes a new copy first and the next frame draws the whole scene again. Rain drops (bl set) and motion blur
+    // also read the scene after the copy, so they keep it.
+    if (app->getMemory<x86::reg32>(cpu.esp) == SceneCopyReturn && app->getMemory<x86::reg32>(GameState) == 6
+        && !(cpu.ebx & 0xffu) && app->getMemory<x86::reg32>(MotionBlur) == 0 && source && dest && !sourceRect && !destRect
+        && source->role() == Surface::RoleLevel && dest->role() == Surface::RoleLevel && source->container()
+        && dest->container() && source->container()->swapImages(*dest->container()))
+        return D3D_OK;
     render::Target target;
     uint16_t dw, dh;
     if (!source || !dest || source == dest || !targetOf(dest, &target, &dw, &dh)

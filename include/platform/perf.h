@@ -68,18 +68,10 @@ enum Overlap
     OverlapCount
 };
 
-// The per-frame audio update on a thread of its own (audio_parallel): counts and microsecond sums per log line.
+// MainLoop's audio update: counts and microsecond sums per log line.
 enum Audio
 {
-    AudioAsync,             // MainLoop audio updates run on the audio thread
-    AudioSync,              // MainLoop audio updates run on the game thread
-    AudioThreadUs,          // audio thread running its updates
-    AudioThreadCpuUs,       // audio thread's CPU time in them
-    AudioHandoffUs,         // game thread at the hand-over, until the update's game-thread part has run
-    AudioServed,            // calls the game thread ran for the audio thread
-    AudioBarrierUs,         // game thread waiting for a running update at a barrier
-    AudioEarlyBarriers,     // barriers before the next frame's own one
-    AudioInterleaved,       // game thread taking the audio System lock while an update runs on the audio thread
+    AudioUpdates,           // updates run
     AudioBatchWaitUs,       // batched lock: waiting for the audio System lock before an update
     AudioBatchHeldUs,       // holding it through the update
     AudioBatchReleases,     // given up while the update blocked on something else
@@ -90,7 +82,7 @@ enum Audio
 enum AudioLockPart
 {
     AudioLockSim,           // MainLoop's first event flush: the sim steps
-    AudioLockUpdate,        // the audio update, or its part that runs on the game thread
+    AudioLockUpdate,        // the audio update
     AudioLockOther,
     AudioLockPartCount
 };

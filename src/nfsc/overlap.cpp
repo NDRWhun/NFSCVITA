@@ -1,8 +1,6 @@
 // Around a display call running beside the game thread: events the display thread posts wait for
-// the barrier in a buffer of its own, and code that loads or unloads data waits for the barrier first (and for an audio
-// update running beside the game thread, audio_parallel).
+// the barrier in a buffer of its own, and code that loads or unloads data waits for the barrier first.
 
-#include "audioupdate.h"
 #include "display.h"
 #include "framephases.h"
 #include "guestcall.h"
@@ -55,7 +53,6 @@ void sub_759510_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_750e30_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_75aa10_guest(win32::WinApplication* app, x86::CPU& cpu);
 void sub_6b5f00(win32::WinApplication* app, x86::CPU& cpu);
-void sub_5f9e40_guest(win32::WinApplication* app, x86::CPU& cpu);
 
 namespace native
 {
@@ -335,13 +332,10 @@ namespace
 {
 
 // An effect's constructor or destructor (its emitters and their particle clouds, which EmitterSystem::Render draws):
-// after a running audio update; then after a running display call, or under the effects lock while a display call
+// after a running display call, or under the effects lock while a display call
 // runs (on either thread).
-void effectChange(win32::MethodPtr self, win32::MethodPtr body, win32::WinApplication* app, x86::CPU& cpu)
+void effectChange(win32::MethodPtr body, win32::WinApplication* app, x86::CPU& cpu)
 {
-    if (audioupdate::handOver(app, cpu, self))
-        return;
-    audioupdate::barrier(app, cpu);
     if (!display::concurrent())
     {
         display::barrier(app, cpu);
@@ -387,13 +381,10 @@ void sub_561590(win32::WinApplication* app, x86::CPU& cpu)
     sub_561590_guest(app, cpu);
 }
 
-// After a running audio update and a running display call; on the audio thread they run on the game thread.
+// After a running display call.
 #define NFSC_AFTER_BARRIER(address)                                                             \
     void sub_##address(win32::WinApplication* app, x86::CPU& cpu)                               \
     {                                                                                           \
-        if (audioupdate::handOver(app, cpu, &sub_##address))                                    \
-            return;                                                                             \
-        audioupdate::barrier(app, cpu);                                                         \
         display::barrier(app, cpu);                                                             \
         sub_##address##_guest(app, cpu);                                                        \
     }
@@ -431,15 +422,12 @@ NFSC_AFTER_BARRIER(45d830)
 
 #undef NFSC_AFTER_BARRIER
 
-// After a running audio update and a running display call, and after the rest of an unfinished stepped section
+// After a running display call, and after the rest of an unfinished stepped section
 // activation: other chunk loads and unloads, resource file unloads, the world's shutdown and scenery group changes keep
 // their order with the section's chunk loads.
 #define NFSC_AFTER_LOADING(address)                                                             \
     void sub_##address(win32::WinApplication* app, x86::CPU& cpu)                               \
     {                                                                                           \
-        if (audioupdate::handOver(app, cpu, &sub_##address))                                    \
-            return;                                                                             \
-        audioupdate::barrier(app, cpu);                                                         \
         display::barrier(app, cpu);                                                             \
         streaming::finishSteps(app, cpu);                                                       \
         sub_##address##_guest(app, cpu);                                                        \
@@ -461,9 +449,6 @@ NFSC_AFTER_LOADING(7d9320)
 // changes only the instance's hidden bit runs at the barrier (game code sees the old flags word until then).
 void sub_79f150(win32::WinApplication* app, x86::CPU& cpu)
 {
-    if (audioupdate::handOver(app, cpu, &sub_79f150))
-        return;
-    audioupdate::barrier(app, cpu);
     const x86::reg32 caller = rc::ld32(cpu.esp);
     const x86::reg32 override = cpu.ecx;
     const x86::reg32 pack = rc::ld32(cpu.esp + 4);
@@ -489,13 +474,10 @@ void sub_79f150(win32::WinApplication* app, x86::CPU& cpu)
 
 // eStreamPackLoader::UnloadStreamingEntry (thiscall: name hashes, count; ret 8): for each hash, moves its stream pack to
 // the front of the loader's pack list, takes one from the entry's use count and, at none, waits for the end of
-// rendering (0x732840, the barriers) and unloads the entry. After a running audio update; beside a running display
+// rendering (0x732840, the barriers) and unloads the entry. Beside a running display
 // call, so only an entry's unload waits.
 void sub_55bb60(win32::WinApplication* app, x86::CPU& cpu)
 {
-    if (audioupdate::handOver(app, cpu, &sub_55bb60))
-        return;
-    audioupdate::barrier(app, cpu);
     sub_55bb60_guest(app, cpu);
 }
 
@@ -503,21 +485,18 @@ void sub_55bb60(win32::WinApplication* app, x86::CPU& cpu)
 // the emitter system's effect list); a destructor with a deletion subscriber runs it after the barrier.
 void sub_759510(win32::WinApplication* app, x86::CPU& cpu)
 {
-    overlap::effectChange(&sub_759510, &sub_759510_guest, app, cpu);
+    overlap::effectChange(&sub_759510_guest, app, cpu);
 }
 
 void sub_750e30(win32::WinApplication* app, x86::CPU& cpu)
 {
     if (rc::ld32(cpu.ecx + overlap::EffectSubscriber) && rc::ld32(cpu.ecx + overlap::EffectSubscriberCallback))
     {
-        if (audioupdate::handOver(app, cpu, &sub_750e30))
-            return;
-        audioupdate::barrier(app, cpu);
         display::barrier(app, cpu);
         sub_750e30_guest(app, cpu);
         return;
     }
-    overlap::effectChange(&sub_750e30, &sub_750e30_guest, app, cpu);
+    overlap::effectChange(&sub_750e30_guest, app, cpu);
 }
 
 // EmitterSystem::Render (particle clouds, linked and geometry particles, DrawXenonEmitters): under the effects lock
@@ -534,13 +513,11 @@ void sub_75aa10(win32::WinApplication* app, x86::CPU& cpu)
 }
 
 // ServiceResourceLoading: after the barriers when it has load completion callbacks to run (counts at 0xa995dc and
-// 0xa995e4); starting file reads needs no wait. On the audio thread it runs on the game thread. MainLoop's call beside
+// 0xa995e4); starting file reads needs no wait. MainLoop's call beside
 // a running display call that would wait (or while an earlier one waits) runs at the frame's barrier instead (MainLoop
 // does not read its result).
 void sub_6b68d0(win32::WinApplication* app, x86::CPU& cpu)
 {
-    if (audioupdate::handOver(app, cpu, &sub_6b68d0))
-        return;
     const bool mainLoopCall = rc::ld32(cpu.esp) == overlap::MainLoopServiceLoading;
     if (mainLoopCall)
     {
@@ -556,7 +533,6 @@ void sub_6b68d0(win32::WinApplication* app, x86::CPU& cpu)
     }
     if (rc::ld32(overlap::LoadCallbacks) || rc::ld32(overlap::NewLoadCallbacks))
     {
-        audioupdate::barrier(app, cpu);
         display::barrier(app, cpu);
     }
     const bool outer = overlap::s_mainLoopService;
@@ -609,41 +585,6 @@ void sub_5bb510(win32::WinApplication* app, x86::CPU& cpu)
     display::startEarly(app, cpu);
 }
 
-// FEngine::Render: on the display thread of a call that started before MainLoop's FEManager::Update, after that
-// update. Render first unlinks every package of the engine's package list (+0xd8:
-// count +0xdc, ends +0xe0 and +0xe4; FEMinList::RemNode leaves 0xabadcafe in the links) and then links them back
-// sorted by priority (+0x1c), then draws each package's objects. Game-thread code reads that list at any time
-// (cFEng::IsPackageInControl from the sim) and changes it (FEngine::UnloadPackage from event stimuli, chyron dismissal,
-// cFEng::PopNoControlPackage, FEngine::PushPackage and ProcessPackageCommands from FEManager::Update, which a
-// display_frontend call no longer waits for after 100 ms or once the game thread waits for the Direct3D layer), and an
-// unloaded package is freed. On a call beside the game thread, the display thread holds the execution lock for the
-// whole of Render, so Render and game-thread code run in turn as in the game's own single thread. The game
-// thread gives the lock up at its next preemption point (the FEMinList link changes have none inside).
-void sub_5f9e40(win32::WinApplication* app, x86::CPU& cpu)
-{
-    display::waitFrontEnd(cpu);
-    if (!display::onDisplayThread(cpu) || !display::concurrent())
-    {
-        sub_5f9e40_guest(app, cpu);
-        return;
-    }
-    const bool timed = pf::perf::enabled();
-    const uint32_t start = timed ? pf::perf::now() : 0;
-    const bool held = app->holdContext(cpu);
-    const uint32_t acquired = timed ? pf::perf::now() : 0;
-    sub_5f9e40_guest(app, cpu);
-    if (!held)
-        return;
-    app->releaseHeldContext(cpu);
-    if (timed)
-    {
-        phases::frontEndLock(acquired - start);
-        pf::perf::overlap(pf::perf::OverlapHolds, 1);
-        pf::perf::overlap(pf::perf::OverlapHoldUs, acquired - start);
-        pf::perf::overlap(pf::perf::OverlapHeldUs, pf::perf::now() - acquired);
-    }
-}
-
 // The engine's passes that release up to three Direct3D objects queued for release (lists at 0xb1dbf8 and 0xb1eab0):
 // while a display call runs beside the game thread they run at the barrier instead.
 void sub_725b40(win32::WinApplication* app, x86::CPU& cpu)
@@ -669,13 +610,10 @@ void sub_726090(win32::WinApplication* app, x86::CPU& cpu)
 }
 
 // The engine's empty wait for the end of rendering, called before chunks unload, streaming sections and entries are
-// freed, car skins and logos are rewritten and the front end's cars go: the barriers of the audio update and the
+// freed, car skins and logos are rewritten and the front end's cars go: the barrier of the
 // display call.
 void sub_732840(win32::WinApplication* app, x86::CPU& cpu)
 {
-    if (audioupdate::handOver(app, cpu, &sub_732840))
-        return;
-    audioupdate::barrier(app, cpu);
     display::barrier(app, cpu);
     // What follows unloads or frees: after an unfinished stepped section activation.
     streaming::finishSteps(app, cpu);

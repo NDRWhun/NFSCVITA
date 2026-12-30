@@ -77,6 +77,7 @@ NATIVE_OVERRIDES = [
     0x43c670,   # AIVehicleHuman::Update: the player car's AI (the roam benchmark gives it targets)
     0x87f970,   # VP6 movie frame decode (native decoder, src/nfsc/vp6.cpp)
     0x57dff0,   # movie frame YUV to RGB conversion into a locked texture (format 1 native)
+    0x712ac0,   # back buffer size of the resolution setting (the display's size)
     0x725c80,   # texture creation from a texture pack entry (button glyphs replace key textures, src/nfsc/prompts.cpp)
     0x7d0060,   # LoadedRideInfo::LoadedRideInfo (front-end cars while the front end loads, src/nfsc/fecar.cpp)
     0x7e55e0,   # CarRenderInfo::CarRenderInfo (front-end LOD range while the front end loads, src/nfsc/fecar.cpp)
@@ -257,9 +258,21 @@ NATIVE_OVERRIDES = [
     0x725b40,   # deferred Direct3D object releases (at the display overlap's barrier while a call runs)
     0x726090,   # deferred Direct3D object releases of the frame end
     0x5bb510,   # FEManager::Update (display_overlap=4 starts the display call after MainLoop's call)
-    0x5f9e40,   # FEngine::Render (waits for MainLoop's FEManager::Update with display_frontend; fe_render_lock)
-    0x521fe0,   # EAXSound::Update (src/nfsc/audioupdate.cpp: on the audio thread with audio_parallel)
-    0x521860,   # EAXAemsManager::Update (on the game thread when the audio thread reaches it)
+    0x50e600,   # speech stream idle test (src/nfsc/audioupdate.cpp: no wait for the mixer)
+    0x5f9e40,   # FEngine::Render (src/nfsc/frontend.cpp: beside the game thread, under the front end lock)
+    0x5ea370,   # FEMinList::AddNode (front end lock, as the functions below)
+    0x5ea420,   # FEMinList::RemNode
+    0x5f4470,   # FEng string buffer growth
+    0x5f8430,   # FEng string assignment
+    0x599be0,   # FEObject render cache release
+    0x5fd610,   # FEngine::UnloadPackage
+    0x6005f0,   # FEngine::PushPackage
+    0x600c90,   # FEngine::Update
+    0x5b0de0,   # FE package data unload
+    0x5858d0,   # FE package data lookup by name (moves the entry to the front; package data lock)
+    0x585890,   # FE package data lookup by file
+    0x585a30,   # FE package data link
+    0x521fe0,   # EAXSound::Update (src/nfsc/audioupdate.cpp: one hold of the audio System lock)
     0x8cf74b,   # Csis::System::Lock, the audio System lock (counted for perf_log)
     0x79fa60,   # ScenerySectionHeader::DrawAScenery (src/nfsc/displayports.cpp)
     0x79fdb0,   # ScenerySectionHeader::TreeCull (src/nfsc/displayports.cpp)

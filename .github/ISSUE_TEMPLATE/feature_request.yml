@@ -14,4 +14,4 @@ body:
     id: version
     attributes:
       label: Port version you're using
-      placeholder: "Playtest 0.9"
+      placeholder: "1.0"

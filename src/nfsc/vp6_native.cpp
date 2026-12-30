@@ -285,7 +285,7 @@ void loadSettings()
 {
     s_loaded = true;
     s_shadow = pf::Config::devBool("shadow_vp6", false);
-    const int cores = pf::cores::core3For(pf::cores::UseMovie) ? 4 : 3;
+    const int cores = pf::cores::hasCore3() ? 4 : 3;
     s_bodyMutex = new pf::LwMutex("vp6 frame");
     vp6::setMemoryBase(uintptr_t(win32::g_guestBase));
     char where[64] = "";

@@ -1,5 +1,4 @@
 #include "display.h"
-#include "audioupdate.h"
 #include "bench.h"
 #include "census.h"
 #include "framephases.h"
@@ -116,7 +115,6 @@ enum ShimToken
     TokenNone,
     TokenHeld,
     TokenDevice,
-    TokenHeldDevice,    // the audio thread: the Direct3D layer, then the execution lock
     // fx_profile on the display thread: with the token above, bits 8-15 the outer layer, 16-31 the outer shim id.
     TokenTagged = 0x10
 };
@@ -244,36 +242,18 @@ void releaseFrontEnd();
 win32::MethodPtr s_deviceShim = nullptr;
 uint32_t s_deviceShimStart = 0;
 
-// Shim gate while an overlapped call or an audio update runs: the display thread takes the execution lock for shims
-// that need it, other threads take the Direct3D layer for Direct3D calls while a call overlaps; the audio thread takes
-// the execution lock for every shim that is not free, and the Direct3D layer first for Direct3D calls. A shim's class
-// is looked up once and kept in its slot.
+// Shim gate while an overlapped call runs: the display thread takes the execution lock for shims that need it, other
+// threads take the Direct3D layer for Direct3D calls. A shim's class is looked up once and kept in its slot.
 int shimEnter(win32::WinApplication* app, const x86::CPU& cpu, win32::MethodPtr shim, win32::shimgate::Slot& slot)
 {
     const bool display = cpu.efs == s_displayBlock.load(std::memory_order_relaxed);
-    const bool audio = !display && audioupdate::onAudioThread(cpu);
-    if (!display && !audio && !s_concurrent.load(std::memory_order_acquire))
+    if (!display && !s_concurrent.load(std::memory_order_acquire))
         return TokenNone;
     int kind = slot.load(std::memory_order_relaxed);
     if (kind < 0)
     {
         kind = shimClass(shim);
         slot.store(int8_t(kind), std::memory_order_relaxed);
-    }
-    if (audio)
-    {
-        if (kind == ShimFree)
-            return TokenNone;
-        const bool device = kind == ShimDevice;
-        if (device)
-            s_deviceLock.lock();
-        if (!app->holdContext(cpu))
-        {
-            if (device)
-                s_deviceLock.unlock();
-            return TokenNone;
-        }
-        return device ? TokenHeldDevice : TokenHeld;
     }
     if (display)
     {
@@ -340,7 +320,7 @@ void shimLeave(win32::WinApplication* app, const x86::CPU& cpu, int token)
         pf::layers::g_shim.store(uint16_t(uint32_t(token) >> 16), std::memory_order_relaxed);
         token &= TokenTagged - 1;
     }
-    if (token == TokenHeld || token == TokenHeldDevice)
+    if (token == TokenHeld)
         app->releaseHeldContext(cpu);
     if (token == TokenDevice && s_deviceShim)
     {
@@ -348,7 +328,7 @@ void shimLeave(win32::WinApplication* app, const x86::CPU& cpu, int token)
         phases::gameDevice(entry ? entry->name : "?", pf::perf::now() - s_deviceShimStart);
         s_deviceShim = nullptr;
     }
-    if (token == TokenDevice || token == TokenHeldDevice)
+    if (token == TokenDevice)
         s_deviceLock.unlock();
 }
 
@@ -743,7 +723,7 @@ void configure()
     s_frontEnd = s_overlap == 4;
     if (s_frontEnd)
         s_frontEndDone = new pf::Semaphore("display_fe_wait", 0);
-    if (s_overlap || audioupdate::enabled())
+    if (s_overlap)
         win32::shimgate::install(&shimEnter, &shimLeave);
 }
 
@@ -915,7 +895,7 @@ void barrier(win32::WinApplication* app, x86::CPU& cpu, bool early, x86::reg32 s
             phases::serialArm();
         }
     }
-    closeShimGate();
+    win32::shimgate::g_open.fetch_sub(1, std::memory_order_relaxed);
     s_concurrent.store(false, std::memory_order_seq_cst);
     sections::replayDisplayMoves();
     if (pf::perf::enabled())
@@ -924,18 +904,6 @@ void barrier(win32::WinApplication* app, x86::CPU& cpu, bool early, x86::reg32 s
         cpu.terminate = true;
     census::overlapEnd();
     overlap::drain(app, cpu);
-}
-
-void openShimGate(win32::WinApplication* app)
-{
-    if (s_shimClasses.empty())
-        classifyShims(app);
-    win32::shimgate::g_open.fetch_add(1, std::memory_order_relaxed);
-}
-
-void closeShimGate()
-{
-    win32::shimgate::g_open.fetch_sub(1, std::memory_order_relaxed);
 }
 
 }

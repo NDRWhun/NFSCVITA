@@ -434,6 +434,8 @@ public:
                          const RECT* rect, DWORD flags);
     HRESULT UnlockRectCube(WinApplication* app, x86::CPU& cpu, DWORD face, UINT level);
     HRESULT AddDirtyRectCube(WinApplication* app, x86::CPU& cpu, DWORD face, const RECT* rect);
+    // Exchanges the images of two render targets of the same size and format; false when they differ.
+    bool swapImages(Texture& other);
     // A movie frame for the locked level 0 (streamPlanes in d3d9.h); false when the texture cannot show it.
     bool streamPlanes(uint32_t pitch, const render::Planes& planes);
 

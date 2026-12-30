@@ -3,7 +3,6 @@
 // still read the current one).
 
 #include <winapi/d3d9_internal.h>
-#include <platform/config.h>
 #include <platform/gxm.h>
 #include <platform/log.h>
 #include <platform/perf.h>
@@ -288,6 +287,18 @@ bool Texture::streamPlanes(uint32_t pitch, const render::Planes& planes)
         }
     }
     gpu().writePlanes(m_planes, planes);
+    return true;
+}
+
+bool Texture::swapImages(Texture& other)
+{
+    const render::TextureDesc& a = m_desc;
+    const render::TextureDesc& b = other.m_desc;
+    if (!m_storage || !other.m_storage || !a.target || !b.target || a.cube || b.cube || a.levels != 1 || b.levels != 1
+        || a.format != b.format || a.width != b.width || a.height != b.height || a.linear != b.linear
+        || m_storage->depth || other.m_storage->depth)
+        return false;
+    std::swap(m_storage, other.m_storage);
     return true;
 }
 
@@ -947,16 +958,12 @@ HRESULT Query::Issue(WinApplication* app, x86::CPU& cpu, DWORD flags)
 
 // Not done yet with FLUSH: waits for the GPU (the result is the same as polling until done). An event in the frame
 // still being recorded counts as flushed once every submitted frame is done; without FLUSH it answers S_FALSE.
-// event_query_lag=n: an event counts as done once the GPU finished the frame n before its own (the frame slots still
-// bound the frames in flight).
 HRESULT Query::GetData(WinApplication* app, x86::CPU& cpu, x86::reg32 data, DWORD size, DWORD flags)
 {
     if (size && !data)
         return D3DERR_INVALIDCALL;
-    static const uint32_t s_eventLag = uint32_t(std::max(0, std::min(2, pf::Config::getInt("event_query_lag", 0))));
     const DWORD EventQuery = 8;     // D3DQUERYTYPE_EVENT
-    const uint32_t lag = m_type == EventQuery ? s_eventLag : 0;
-    const uint32_t frame = m_frame > lag ? m_frame - lag : 0;
+    const uint32_t frame = m_frame;
     bool done = !frame || gpu().completedFrame() >= frame;
     if (!done && (flags & D3DGETDATA_FLUSH))
     {

@@ -178,6 +178,7 @@ WinApplication::WinApplication(const char* appName, x86::reg32 baseAddress, cons
     ,   m_executionContext(new Mutex("ExecutionContext", Mutex::KernelPriority))
     ,   m_preemptWaiters(0)
     ,   m_contextDepth(0)
+    ,   m_frontEndLock(new pf::LwMutex("front_end"))
     ,   m_resourceContext(new Mutex("Resource"))
     ,   m_methodSlots((x86::reg32(1) << s_initialMethodSlotBits) + 1, MethodSlot{0, &callAddressZero})
     ,   m_methodShift(32 - s_initialMethodSlotBits)
@@ -230,6 +231,7 @@ WinApplication::~WinApplication()
     MemMap::fini();
     delete m_resourceContext;
     delete m_executionContext;
+    delete m_frontEndLock;
     RC_ASSERT(s_resourceCount.load() == 0);
 }
 
@@ -511,6 +513,12 @@ void WinApplication::lockContext(const x86::CPU& cpu)
     Mutex* executionContext = getMemory<Mutex*>(cpu.efs + ThreadLockOffset);
     if (!executionContext)
         return;
+    const x86::reg32 frontEnd = getMemory<x86::reg32>(cpu.efs + teb::HostFrontEnd);
+    if (frontEnd & FrontEndDropped)
+    {
+        m_frontEndLock->lock();
+        getMemory<x86::reg32>(cpu.efs + teb::HostFrontEnd) = frontEnd & ~FrontEndDropped;
+    }
     ThreadControl* control = getMemory<ThreadControl*>(cpu.efs + ThreadControlOffset);
     const scheduler::Level level = scheduler::level(control);
     const bool timed = pf::perf::enabled();
@@ -556,6 +564,12 @@ void WinApplication::unlockContext(const x86::CPU& cpu)
         ThreadControl* const control = getMemory<ThreadControl*>(cpu.efs + ThreadControlOffset);
         if (m_contextDepth == 1)
         {
+            const x86::reg32 frontEnd = getMemory<x86::reg32>(cpu.efs + teb::HostFrontEnd);
+            if (frontEnd != 0 && !(frontEnd & (FrontEndKept | FrontEndDropped)))
+            {
+                getMemory<x86::reg32>(cpu.efs + teb::HostFrontEnd) = frontEnd | FrontEndDropped;
+                m_frontEndLock->unlock();
+            }
             s_lockOwner.store(nullptr, std::memory_order_relaxed);
             scheduler::watchReleased(control, pf::perf::g_nextBlock, getMemory<x86::reg32>(cpu.esp),
                                      __builtin_return_address(0));

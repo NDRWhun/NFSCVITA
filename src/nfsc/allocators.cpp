@@ -3,7 +3,6 @@
 // translated code does; every other path runs the translated body under the same lock. While a display call runs beside the game thread, frees wait for
 // the barrier, so neither thread sees memory the other freed taken again.
 
-#include "audioupdate.h"
 #include "census.h"
 #include "display.h"
 #include "guestcall.h"
@@ -207,22 +206,16 @@ x86::reg32 poolOf(x86::reg32 block)
 // TrackStreamer::HandleMemoryAllocation runs beside a display call; -1: none.
 std::atomic<int> s_immediatePool{ -1 };
 
-// The slot pool calls that change pools other threads use (flush, cleanup, delete) first wait for an audio update and
-// a display call running beside the caller, before they take the lock; the audio thread hands them to the game thread.
+// The slot pool calls that change pools other threads use (flush, cleanup, delete) first wait for a display call
+// running beside the caller, before they take the lock.
 // Nested in a locked slot pool body they run at once: there the outer call has passed those waits already
 // (SlotPoolManager::CleanupExpandedSlotPools around SlotPool::CleanupExpandedSlotPools) or works on a pool no other
 // thread sees yet (NewSlotPool's FlushSlotPool of the pool it just made, also when an expanding SlotPool::Malloc
-// makes it), and a wait there would hold the lock while the display call may wait for it. True when the call ran on the
-// game thread instead.
-bool waitBeforePoolChange(win32::WinApplication* app, x86::CPU& cpu, win32::MethodPtr self)
+// makes it), and a wait there would hold the lock while the display call may wait for it.
+void waitBeforePoolChange(win32::WinApplication* app, x86::CPU& cpu)
 {
-    if (s_slotPoolLock.heldBy(cpu))
-        return false;
-    if (audioupdate::handOver(app, cpu, self))
-        return true;
-    audioupdate::barrier(app, cpu);
-    display::barrier(app, cpu);
-    return false;
+    if (!s_slotPoolLock.heldBy(cpu))
+        display::barrier(app, cpu);
 }
 
 }
@@ -459,12 +452,10 @@ void sub_4777a0(win32::WinApplication* app, x86::CPU& cpu)
     sub_4777a0_guest(app, cpu);
 }
 
-// SlotPool::FlushSlotPool: after an audio update and a display call running beside the caller (on the game thread when
-// the audio thread calls it), unless nested in a locked slot pool body.
+// SlotPool::FlushSlotPool: after a display call running beside the caller, unless nested in a locked slot pool body.
 void sub_46f470(win32::WinApplication* app, x86::CPU& cpu)
 {
-    if (waitBeforePoolChange(app, cpu, &sub_46f470))
-        return;
+    waitBeforePoolChange(app, cpu);
     const AllocatorGuard guard(s_slotPoolLock, app, cpu);
     sub_46f470_guest(app, cpu);
 }
@@ -472,8 +463,7 @@ void sub_46f470(win32::WinApplication* app, x86::CPU& cpu)
 // SlotPool::CleanupExpandedSlotPools: as FlushSlotPool.
 void sub_4770c0(win32::WinApplication* app, x86::CPU& cpu)
 {
-    if (waitBeforePoolChange(app, cpu, &sub_4770c0))
-        return;
+    waitBeforePoolChange(app, cpu);
     const AllocatorGuard guard(s_slotPoolLock, app, cpu);
     sub_4770c0_guest(app, cpu);
 }
@@ -481,8 +471,7 @@ void sub_4770c0(win32::WinApplication* app, x86::CPU& cpu)
 // SlotPoolManager::CleanupExpandedSlotPools: as FlushSlotPool.
 void sub_477210(win32::WinApplication* app, x86::CPU& cpu)
 {
-    if (waitBeforePoolChange(app, cpu, &sub_477210))
-        return;
+    waitBeforePoolChange(app, cpu);
     const AllocatorGuard guard(s_slotPoolLock, app, cpu);
     sub_477210_guest(app, cpu);
 }
@@ -511,8 +500,7 @@ void sub_477860(win32::WinApplication* app, x86::CPU& cpu)
 // SlotPoolManager::DeleteSlotPool: as FlushSlotPool.
 void sub_4778b0(win32::WinApplication* app, x86::CPU& cpu)
 {
-    if (waitBeforePoolChange(app, cpu, &sub_4778b0))
-        return;
+    waitBeforePoolChange(app, cpu);
     const AllocatorGuard guard(s_slotPoolLock, app, cpu);
     sub_4778b0_guest(app, cpu);
 }

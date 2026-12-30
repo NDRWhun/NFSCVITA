@@ -142,8 +142,6 @@ public:
     static int currentId();
     static bool setCurrentPriority(int priority);
     static bool setCurrentCpuMask(int cpuMask);
-    // Threads whose mask is Cpu3 alone get every priority this many steps lower (at most PriorityLowest).
-    static void setCore3Lower(int steps);
 
 private:
     Thread(const Thread&) = delete;
@@ -155,7 +153,6 @@ private:
     void*   m_argument;
     bool    m_started;
     uint32_t m_stackSize;
-    int     m_cpuMask;
 };
 
 // Kernel objects of the classes above that exist now, and the stack bytes of the existing threads.
